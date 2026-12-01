@@ -1307,19 +1307,9 @@ pub const Validator = struct {
 
     /// Wasm spec 3.0 §3.3.10.8 — `throw_ref`: re-raise an
     /// exception via an `exnref` on the operand stack.
-    /// Polymorphic-stack from here. v2.0 catalogue can't express
-    /// the (ref null exn) type so we accept any reftype as the
-    /// popped value (same caveat as 10.R-1..5 typed-ref
-    /// catalogue limitation).
+    /// Polymorphic-stack from here.
     fn opThrowRef(self: *Validator) Error!void {
-        const top = try self.popAny();
-        switch (top) {
-            .bot => {},
-            .known => |t| if (!t.isRef()) {
-                self.mismatch = .{ .expected_ref = t };
-                return Error.StackTypeMismatch;
-            },
-        }
+        try self.popExpect(ValType.exnref);
         self.markUnreachable();
     }
 
@@ -1817,22 +1807,35 @@ pub const Validator = struct {
     /// Wasm spec 3.0 §3.3.5.3 — `ref.test heap_type` /
     /// `ref.test_null heap_type`: consume the SLEB128 heap_type
     /// immediate (D-453: a concrete idx ≥ 64 is multi-byte — decode
-    /// to advance pos past the full immediate, not one byte); pop
-    /// reftype; push i32.
+    /// to advance pos past the full immediate, not one byte); pop a
+    /// reference in the target's hierarchy; push i32.
     fn opRefTest(self: *Validator) Error!void {
         // `readTypedRef` validates well-formedness + advances pos past the
-        // full SLEB (the result type itself is unused here — ref.test pushes
-        // i32). `nullable` is immaterial to advancing; pass false.
-        _ = init_expr.readTypedRef(self.body, &self.pos, false) catch return Error.BadValType;
-        const top = try self.popAny();
-        switch (top) {
-            .bot => {},
-            .known => |t| if (!t.isRef()) {
-                self.mismatch = .{ .expected_ref = t };
-                return Error.StackTypeMismatch;
-            },
-        }
+        // full SLEB. `nullable` does not change the hierarchy; pass false.
+        const target = init_expr.readTypedRef(self.body, &self.pos, false) catch return Error.BadValType;
+        try self.popExpect(self.hierarchyTop(target.ref.heap_type));
         try self.pushType(.i32);
+    }
+
+    /// Wasm 3.0 §3.3.5.3 / §3.3.5.4 — a cast's operand is any reference in
+    /// its target's hierarchy, `(ref null top(ht))` (the reference
+    /// interpreter's `top_of_heaptype`). A concrete type's hierarchy is its
+    /// typedef's kind; with no kinds threaded every concrete type is a
+    /// function type, as `subtypeCtx` assumes.
+    fn hierarchyTop(self: *const Validator, ht: zir.HeapType) ValType {
+        const top: zir.AbstractHeapType = switch (ht) {
+            .abstract => |a| switch (a) {
+                .any, .eq, .i31, .struct_, .array, .none => .any,
+                .func, .nofunc => .func,
+                .extern_, .noextern => .extern_,
+                .exn, .noexn => .exn,
+            },
+            .concrete => |idx| if (idx < self.module_types_kinds.len) switch (self.module_types_kinds[idx]) {
+                .func => .func,
+                .structdef, .arraydef => .any,
+            } else .func,
+        };
+        return .{ .ref = zir.RefType.abs(top, true) };
     }
 
     /// Wasm spec 3.0 §3.3.5.4 — `ref.cast (ref ht)` / `ref.cast null
@@ -1854,8 +1857,9 @@ pub const Validator = struct {
         switch (top) {
             .bot => try self.pushBot(),
             .known => |t| {
-                if (!t.isRef()) {
-                    self.mismatch = .{ .expected_ref = t };
+                const want = self.hierarchyTop(target.ref.heap_type);
+                if (!self.subtypeCtx(t, want)) {
+                    self.mismatch = .{ .types = .{ .expected = want, .found = t } };
                     return Error.StackTypeMismatch;
                 }
                 try self.pushType(target);
@@ -2159,19 +2163,9 @@ pub const Validator = struct {
     }
 
     /// Wasm spec 3.0 §3.3.5.6.13 — `array.len`: pop an arrayref
-    /// (`(ref null array)`), push i32. Pre-RTT we accept any
-    /// reftype on the operand (the spec restricts to arrayref-
-    /// subtypes; runtime traps NullReference until array creation
-    /// ops land).
+    /// (`(ref null array)`), push i32.
     fn opArrayLen(self: *Validator) Error!void {
-        const top = try self.popAny();
-        switch (top) {
-            .bot => {},
-            .known => |t| if (!t.isRef()) {
-                self.mismatch = .{ .expected_ref = t };
-                return Error.StackTypeMismatch;
-            },
-        }
+        try self.popExpect(.{ .ref = zir.RefType.abs(.array, true) });
         try self.pushType(.i32);
     }
 
@@ -2234,15 +2228,8 @@ pub const Validator = struct {
         // with a `(ref null $t)` target (nullable ⊄ non-null). All six
         // br_on_cast{,_fail} assert_invalid fixtures hinge on this.
         if (!self.subtypeCtx(rt2, rt1)) return Error.StackTypeMismatch;
-        // Operand: a ref subtype of rt1 (coarse isRef check pre-RTT).
-        const top = try self.popAny();
-        switch (top) {
-            .bot => {},
-            .known => |t| if (!t.isRef()) {
-                self.mismatch = .{ .expected_ref = t };
-                return Error.StackTypeMismatch;
-            },
-        }
+        // Operand: a subtype of rt1.
+        try self.popExpect(rt1);
         const diff: ValType = .{ .ref = .{
             .nullable = ht1_nullable and !ht2_nullable,
             .heap_type = rt1.ref.heap_type,
@@ -2285,20 +2272,12 @@ pub const Validator = struct {
         try self.pushType(.{ .ref = zir.RefType.abs(.i31, false) });
     }
 
-    /// Wasm spec 3.0 §3.x (GC) — `i31.get_s` / `i31.get_u`: pop a
-    /// reftype (must be an i31 ref at runtime; runtime checks
-    /// `isI31Ref` and traps otherwise), push i32. Validator
-    /// shape identical for both ops (sign vs unsign disambiguation
-    /// is runtime-side).
+    /// Wasm spec 3.0 §3.3.5.8 (GC) — `i31.get_s` / `i31.get_u`: pop an
+    /// `i31ref` (`(ref null i31)`; a null traps at runtime), push i32.
+    /// Validator shape identical for both ops (sign vs unsign
+    /// disambiguation is runtime-side).
     fn opI31Get(self: *Validator) Error!void {
-        const top = try self.popAny();
-        switch (top) {
-            .bot => {},
-            .known => |t| if (!t.isRef()) {
-                self.mismatch = .{ .expected_ref = t };
-                return Error.StackTypeMismatch;
-            },
-        }
+        try self.popExpect(ValType.i31ref);
         try self.pushType(.i32);
     }
 
@@ -3080,23 +3059,6 @@ pub const Validator = struct {
         try self.pushType(t);
     }
 
-    /// Wasm 3.0 §5.4.6 — memarg align uleb bit 6 (0x40) signals
-    /// an explicit memidx LEB follows. Mirrors `lower.zig::emitMemarg`
-    /// byte consumption so validator + lowerer stay in sync; without
-    /// this the validator's position desyncs on bit-6-set memargs
-    /// and subsequent opcodes parse from wrong offsets. Returns the
-    /// memarg's memidx (0 when bit 6 unset) so callers can type the
-    /// address operand per memory (D-324).
-    fn skipMemarg(self: *Validator) Error!u32 {
-        const raw_align = try leb128.readUleb128(u32, self.body, &self.pos);
-        var memidx: u32 = 0;
-        if ((raw_align & 0x40) != 0) {
-            memidx = try leb128.readUleb128(u32, self.body, &self.pos);
-        }
-        try self.skipMemargOffset(memidx);
-        return memidx;
-    }
-
     /// Wasm 3.0 §5.4.6: an i64-indexed (memory64) memory's memarg
     /// offset is a u64 (LEB128 ≤ 10 bytes); a legacy i32 memory's is a
     /// u32 (≤ 5 bytes). clang/lld emit width-padded offset LEBs for
@@ -3116,7 +3078,7 @@ pub const Validator = struct {
     /// align uleb (mask off bit 6 multi-memory flag), validate
     /// the actual alignExp ≤ `max_align_log2` (the op's natural
     /// alignment exponent). Then consume the optional memidx +
-    /// offset uleb just like `skipMemarg`. Rejects with
+    /// offset uleb. Rejects with
     /// `Error.InvalidAlignment` on out-of-range align. Returns the
     /// memidx (0 when bit 6 unset) for per-memory address typing.
     fn readMemargCheckAlign(self: *Validator, max_align_log2: u32) Error!u32 {
@@ -3129,17 +3091,6 @@ pub const Validator = struct {
         }
         try self.skipMemargOffset(memidx);
         return memidx;
-    }
-
-    /// Address operand type for memory ops per Wasm 3.0 §3.4.7 —
-    /// `.i32` for legacy i32-indexed memory; `.i64` for memory64.
-    /// Determined by `self.memory0_idx_type`; per-memidx ops use
-    /// `memIdxTypeAt` (D-324) which falls back here.
-    fn memAddrType(self: *const Validator) ValType {
-        return switch (self.memory0_idx_type) {
-            .i32 => .i32,
-            .i64 => .i64,
-        };
     }
 
     /// D-324 — raw idx_type of a SPECIFIC memidx, falling back to

@@ -46,8 +46,8 @@ const build_options = @import("build_options");
 /// 3.0-only relaxation; sub-3.0 builds require exact `sigEq`. Gating the
 /// `concreteReaches` arm behind this comptime const keeps the 3.0 symbol out of
 /// `-Dwasm=v1_0|v2_0` binaries (ADR-0073 "absent from binary"; ADR-0129 leak fix).
-const wasm_v3_plus = @intFromEnum(build_options.wasm_level) >=
-    @intFromEnum(@TypeOf(build_options.wasm_level).v3_0);
+const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
+    @backingInt(@TypeOf(build_options.wasm_level).v3_0);
 
 const dispatch = @import("../ir/dispatch_table.zig");
 const dbg = @import("../support/dbg.zig");
@@ -139,22 +139,22 @@ pub fn register(table: *DispatchTable) void {
 }
 
 inline fn op(t: ZirOp) usize {
-    return @intFromEnum(t);
+    return @backingInt(t);
 }
 
 // ============================================================
 // Handlers — control flow + parametric + variable
 // ============================================================
 
-fn unreachableOp(_: *InterpCtx, _: *const ZirInstr) anyerror!void {
+fn unreachableOp(_: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     return Trap.Unreachable;
 }
 
-fn nopOp(_: *InterpCtx, _: *const ZirInstr) anyerror!void {
+fn nopOp(_: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     // Wasm `nop` — intentionally empty.
 }
 
-fn selectOp(c: *InterpCtx, _: *const ZirInstr) anyerror!void {
+fn selectOp(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const cond = rt.popOperand().i32;
     const b = rt.popOperand();
@@ -170,14 +170,14 @@ fn selectOp(c: *InterpCtx, _: *const ZirInstr) anyerror!void {
 //             the operand stack; 0/1 for Wasm 1.0, ≥1 for Wasm
 //             2.0 multivalue typeidx blocks).
 
-fn blockOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn blockOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
     const fnz = frame.func orelse return Trap.Unreachable;
     if (instr.payload >= fnz.blocks.items.len) return Trap.Unreachable;
     const blk = fnz.blocks.items[instr.payload];
     // `instr.extra` packs (params << 8) | results for typeidx
-    // blocktypes (per lower.zig readBlockArity — the high byte feeds
+    // blocktypes (per lower.zig readBlockType — the high byte feeds
     // the JIT's end-of-block height calc). The interp's label arity is
     // the RESULT count (low byte); a param-carrying block (e.g.
     // try_table (param i32)) would otherwise set arity = 0x100 and trip
@@ -196,7 +196,7 @@ fn blockOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
     });
 }
 
-fn loopOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn loopOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
     const fnz = frame.func orelse return Trap.Unreachable;
@@ -226,7 +226,7 @@ fn loopOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
     });
 }
 
-fn ifOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn ifOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
     const cond = rt.popOperand().i32;
@@ -251,7 +251,7 @@ fn ifOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
     }
 }
 
-fn elseOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn elseOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     // Reaching else from the then-branch — jump to the matching `end`.
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
@@ -260,7 +260,7 @@ fn elseOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
     frame.pc = fnz.blocks.items[instr.payload].end_inst;
 }
 
-fn endOp(c: *InterpCtx, _: *const ZirInstr) anyerror!void {
+fn endOp(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
     if (frame.label_len == 0) {
@@ -326,12 +326,12 @@ inline fn doBranch(rt: *Runtime, frame: *runtime.Frame, depth: u32) Trap!void {
     frame.pc = target.target_pc;
 }
 
-fn brOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn brOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     try doBranch(rt, rt.currentFrame(), @intCast(instr.payload));
 }
 
-fn brIfOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn brIfOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const cond = rt.popOperand().i32;
     if (cond != 0) {
@@ -361,14 +361,14 @@ fn brOnCastImpl(c: *InterpCtx, instr: *const ZirInstr, is_fail: bool) anyerror!v
     if (take) try doBranch(rt, rt.currentFrame(), labelidx);
 }
 
-fn brOnCastOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn brOnCastOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     return brOnCastImpl(c, instr, false);
 }
-fn brOnCastFailOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn brOnCastFailOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     return brOnCastImpl(c, instr, true);
 }
 
-fn brTableOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn brTableOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
     const idx = rt.popOperand().u32;
@@ -385,7 +385,7 @@ fn brTableOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
 /// Recursive call. Pops args, allocates locals (params + zero-init
 /// declared locals), pushes a frame, recursively runs the callee
 /// body, then pops the frame on return.
-fn callOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn callOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const idx = instr.payload;
     // Host-call short-circuit (§9.4 / 4.7 chunk c). For imports
@@ -396,7 +396,7 @@ fn callOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
         if (rt.host_calls[idx]) |hc| {
             // D-331A: fingerprint linear memory at every host-call boundary so an
             // interp trace can be diffed against the JIT's fd_write/poll_oneoff hooks.
-            dbg.print("mem.cksum", "interp {d} {x}", .{ idx, dbg.fnv1a(rt.memory) });
+            if (dbg.on("mem.cksum")) dbg.print("mem.cksum", "interp {d} {x}", .{ idx, dbg.fnv1a(rt.memory) });
             hc.fn_ptr(rt, hc.ctx) catch |err| {
                 // Cross-module EH (10.E-eh-tail cycle 120): a cross-
                 // module call's thunk transfers an uncaught throw into
@@ -452,7 +452,7 @@ inline fn popTableSelector(rt: *Runtime, idx_type: zir.IdxType) u64 {
     };
 }
 
-fn callIndirectOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn callIndirectOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const tableidx = instr.extra;
     if (tableidx >= rt.tables.len) return Trap.Unreachable;
@@ -508,7 +508,7 @@ fn callIndirectOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
 /// Differs from call_indirect by sourcing the funcref directly
 /// from the operand stack (no table indexing); spec-required null
 /// trap supplants call_indirect's table-bound UninitializedElement.
-fn callRefOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn callRefOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const ref_v = rt.popOperand();
     if (ref_v.ref == runtime.Value.null_ref) return Trap.NullReference;
@@ -611,7 +611,7 @@ fn signalTailCall(rt: *Runtime, callee: *const zir.ZirFunc) void {
 /// variant of call_ref. Pops funcref + the typeidx-determined args,
 /// runs the same null + sig-mismatch checks, then routes the callee
 /// as `callRefOp` does and tail-calls it.
-fn returnCallRefOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn returnCallRefOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const ref_v = rt.popOperand();
     if (ref_v.ref == runtime.Value.null_ref) return Trap.NullReference;
@@ -638,7 +638,7 @@ fn returnCallRefOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
 /// frame done; the trampoline pops the caller frame, pops args
 /// off the operand stack into fresh callee locals, and continues
 /// iterating in the same Zig stack frame.
-fn returnCallOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn returnCallOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const idx: u32 = @intCast(instr.payload);
     if (idx < rt.host_calls.len) {
@@ -657,7 +657,7 @@ fn returnCallOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
 /// tail-call variant of `call_indirect`. Mirrors `callIndirectOp` +
 /// `tailReturn`. Encoding: `instr.payload` = typeidx, `instr.extra`
 /// = tableidx.
-fn returnCallIndirectOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn returnCallIndirectOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const tableidx = instr.extra;
     if (tableidx >= rt.tables.len) return Trap.Unreachable;
@@ -699,8 +699,8 @@ inline fn sigEq(a: zir.FuncType, b: zir.FuncType) bool {
 pub fn invoke(rt: *Runtime, table: *const DispatchTable, callee: *const zir.ZirFunc) anyerror!void {
     // D-288 / ADR-0167: each wasm call recurses on the host stack here
     // (~8 KiB/frame). Trap CallStackExhausted at the real per-OS native
-    // limit BEFORE a SEGV (the binding guard on the small Windows stack,
-    // where ~128 < the frame_buf[256] cap).
+    // limit BEFORE a SEGV. On every default stack this binds before the
+    // `max_frame_depth` cap (~960 deep on 8 MiB, ~100 on 1 MiB).
     try rt.checkNativeStackLimit(@frameAddress());
     try rt.checkInterrupt(); // ADR-0179 #3a: host-requested timeout/cancel
     const params_len = callee.sig.params.len;
@@ -820,7 +820,7 @@ pub fn invokeCrossRuntime(
 /// When no matching catch is found in the current frame, the
 /// stashed payload is dropped and `Trap.UncaughtException`
 /// propagates (cross-frame unwind lands at 10.E-5d).
-fn throwOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn throwOp(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
     const thrown_tag_idx: u32 = @intCast(instr.payload);
@@ -870,7 +870,7 @@ fn throwOp(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
 /// is NOT re-allocated — `throw_ref` just routes the existing
 /// `*Exception` back through the unwinder, so catch arms that
 /// match see the same payload + tag_idx as the original throw.
-fn throwRefOp(c: *InterpCtx, _: *const ZirInstr) anyerror!void {
+fn throwRefOp(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const frame = rt.currentFrame();
     const ref_v = rt.popOperand();
@@ -967,17 +967,29 @@ fn findAndDispatchCatch(
     return false;
 }
 
-/// Unwind to `target_depth` and push `payload` values onto the
-/// operand stack at the target label's height. Used by catch_
-/// dispatch where `payload` carries the thrown tag's params (the
-/// catch label's stack signature expects exactly these values).
+/// Unwind to `target_depth` and deliver `payload` there. At an enclosing
+/// label, push the values at that label's height and jump to it; at the
+/// function's own label (`target_depth == label_len`, §4.4.8) a `br` returns,
+/// so return from the function with the values as its results. Used by catch_
+/// dispatch where `payload` carries the thrown tag's params (plus the exnref
+/// for a `_ref` clause) — the catch label's signature expects exactly these.
 inline fn dispatchCatchWithPayload(
     rt: *Runtime,
     frame: *runtime.Frame,
     target_depth: u32,
     payload: []const Value,
 ) Trap!void {
-    if (target_depth >= frame.label_len) return Trap.Unreachable;
+    if (target_depth > frame.label_len) return Trap.Unreachable;
+    if (target_depth == frame.label_len) {
+        // The catch targets the function's implicit label (§4.4.8): a `br` to
+        // it returns, so the function returns the delivered values. `payload`
+        // is exactly the function's results (validation pins the label type).
+        // catch_all reaches the same return through `doBranch`; the payload
+        // kinds route here instead.
+        rt.operand_len = frame.operand_base;
+        for (payload) |v| try rt.pushOperand(v);
+        return returnFromFunction(rt, frame);
+    }
     const target = frame.labelAt(target_depth);
     var k: u32 = 0;
     while (k <= target_depth) : (k += 1) _ = frame.popLabel();
@@ -1015,17 +1027,17 @@ fn returnFromFunction(rt: *Runtime, frame: *runtime.Frame) Trap!void {
     frame.done = true;
 }
 
-fn returnOp(c: *InterpCtx, _: *const ZirInstr) anyerror!void {
+fn returnOp(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     try returnFromFunction(rt, rt.currentFrame());
 }
 
-fn drop(c: *InterpCtx, _: *const ZirInstr) anyerror!void {
+fn drop(c: *InterpCtx, _: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     _ = rt.popOperand();
 }
 
-fn localGet(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn localGet(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const idx = instr.payload;
     const frame = rt.currentFrame();
@@ -1033,7 +1045,7 @@ fn localGet(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
     try rt.pushOperand(frame.locals[idx]);
 }
 
-fn localSet(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn localSet(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const idx = instr.payload;
     const frame = rt.currentFrame();
@@ -1041,7 +1053,7 @@ fn localSet(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
     frame.locals[idx] = rt.popOperand();
 }
 
-fn localTee(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn localTee(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const idx = instr.payload;
     const frame = rt.currentFrame();
@@ -1049,14 +1061,14 @@ fn localTee(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
     frame.locals[idx] = rt.topOperand();
 }
 
-fn globalGet(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn globalGet(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const idx = instr.payload;
     if (idx >= rt.globals.len) return Trap.Unreachable;
     try rt.pushOperand(rt.globals[idx].*);
 }
 
-fn globalSet(c: *InterpCtx, instr: *const ZirInstr) anyerror!void {
+fn globalSet(c: *InterpCtx, instr: *const ZirInstr) linksection(dispatch.text_section) anyerror!void {
     const rt = Runtime.fromOpaque(c);
     const idx = instr.payload;
     if (idx >= rt.globals.len) return Trap.Unreachable;

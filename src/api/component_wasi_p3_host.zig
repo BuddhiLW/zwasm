@@ -1,19 +1,18 @@
-// FILE-SIZE-EXEMPT: the complete wasi 0.3 host layer (fs3/sock3/http3 + async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); a per-proposal 3-way sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms (ADR-0099 N2), so cohesion wins while under the 2500 exempt cap.
-//! WASI **0.3** (P3) host layer — fs3 / sock3 / http3 trampolines, the
+// FILE-SIZE-EXEMPT: the wasi 0.3 fs3/sock3 host layer (+ async-lowered table + hook targets; ADR-0207 (c), M4-measured 2026-08-12); an fs3/sock3 sub-split would force pub-leak of the hook targets through hooksTable/registerP3Arms, and a sibling test file would force pub-leak of the fs3 entry points its tests drive (ADR-0099 N2), so cohesion wins. The wasi:http 0.3 host is `component_wasi_p3_http.zig`.
+//! WASI **0.3** (P3) host layer — fs3 / sock3 trampolines, the
 //! async-lowered binding table, and the classifier's P3 arm registration
-//! (ADR-0207 (c); file name reserved by ADR-0190). Depends ONLY on the
-//! substrate `component_wasi_ctx.zig`; the substrate reaches back into this
-//! layer exclusively through `WasiP2Ctx.P3Hooks` (`hooksTable` below).
+//! (ADR-0207 (c); file name reserved by ADR-0190). The http3 trampolines are
+//! `component_wasi_p3_http.zig`. Depends ONLY on the substrate
+//! `component_wasi_ctx.zig` and that file; the substrate reaches back into
+//! both exclusively through `WasiP2Ctx.P3Hooks` (`hooksTable` below).
 
 const std = @import("std");
-const dbg = @import("../support/dbg.zig");
 
 const wasi_host = @import("../wasi/host.zig");
 const wasi_fd = @import("../wasi/fd.zig");
 const wasi_path = @import("../wasi/path.zig");
 const wasi_p1 = @import("../wasi/preview1.zig");
 const p2sock = @import("../wasi/p2_sockets.zig");
-const p3http = @import("../wasi/p3_http.zig");
 const adapter = @import("../wasi/adapter.zig");
 const async_mod = @import("../feature/component/async.zig");
 const Caller = @import("../zwasm/caller.zig").Caller;
@@ -27,9 +26,9 @@ const WasiP2Ctx = ctx_mod.WasiP2Ctx;
 const WasiP2Error = ctx_mod.WasiP2Error;
 const Memory = ctx_mod.Memory;
 const FilestatResult = ctx_mod.FilestatResult;
-const PendingClientSend = ctx_mod.PendingClientSend;
 const ctxMemory = ctx_mod.ctxMemory;
 const ctxIo = ctx_mod.ctxIo;
+const ctxRequireNetwork = ctx_mod.ctxRequireNetwork;
 const ctxTcpSocket = ctx_mod.ctxTcpSocket;
 const ctxUdpSocket = ctx_mod.ctxUdpSocket;
 const descriptorFilestat = ctx_mod.descriptorFilestat;
@@ -41,7 +40,13 @@ const SUBTASK_RETURNED = ctx_mod.SUBTASK_RETURNED;
 const p2WaitUntil = ctx_mod.p2WaitUntil;
 const p2WaitFor = ctx_mod.p2WaitFor;
 
-/// The substrate→P3 hook table (ADR-0207): the six fn-pointers the shared
+const http3_host = @import("component_wasi_p3_http.zig");
+const http3DropTransferredEnd = http3_host.http3DropTransferredEnd;
+const http3ResolveSent = http3_host.http3ResolveSent;
+const http3ClientSend = http3_host.http3ClientSend;
+const pollPendingClientSends = http3_host.pollPendingClientSends;
+
+/// The substrate→P3 hook table (ADR-0207): the fn-pointers the shared
 /// engine / drop / poll paths call instead of naming P3 symbols.
 pub fn hooksTable() WasiP2Ctx.P3Hooks {
     return .{
@@ -49,6 +54,7 @@ pub fn hooksTable() WasiP2Ctx.P3Hooks {
         .udp_receive_complete = sock3UdpReceiveComplete,
         .fail_file_stream = fs3FailFileStream,
         .resolve_send_future = sock3ResolveSendFuture,
+        .resolve_http_sent = http3ResolveSent,
         .sock_err_code = sockErrToFs3Code,
         .dir_stream_read = fs3DirStreamRead,
     };
@@ -532,23 +538,19 @@ fn fs3ReadViaStream(caller: *Caller, self_handle: u32, offset_raw: i64, retptr: 
 fn fs3WriteViaStream(caller: *Caller, self_handle: u32, data_handle: u32, offset_raw: i64) WasiP2Error!u32 {
     const ctx = caller.data(WasiP2Ctx);
     const fd = try fs3Fd(ctx, self_handle);
-    return fs3RegisterFileSink(ctx, fd, data_handle, @bitCast(offset_raw));
+    return fs3RegisterFileSink(ctx, .{ .fd = fd, .pos = @bitCast(offset_raw) }, data_handle);
 }
 
-/// `append-via-stream` (self, data) → future handle: the sink position starts
-/// at the current file size.
+/// `append-via-stream` (self, data) → future handle: each copy, including a
+/// write the guest parked before the sink existed, writes at the file's end
+/// as of that copy, so an append role never reads its `pos`.
 fn fs3AppendViaStream(caller: *Caller, self_handle: u32, data_handle: u32) WasiP2Error!u32 {
     const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
     const fd = try fs3Fd(ctx, self_handle);
-    const size: u64 = switch (try descriptorFilestat(ctx, mem, fd)) {
-        .ok => |fs| fs.size,
-        .err => 0,
-    };
-    return fs3RegisterFileSink(ctx, fd, data_handle, size);
+    return fs3RegisterFileSink(ctx, .{ .fd = fd, .pos = 0, .append = true }, data_handle);
 }
 
-fn fs3RegisterFileSink(ctx: *WasiP2Ctx, fd: wasi_p1.Fd, data_handle: u32, pos: u64) WasiP2Error!u32 {
+fn fs3RegisterFileSink(ctx: *WasiP2Ctx, sink: WasiP2Ctx.FileStreamRole, data_handle: u32) WasiP2Error!u32 {
     // Copy the shared id out BEFORE minting the future pair — the mint grows
     // the end table and invalidates `get`'s pointer.
     const shared_id = blk: {
@@ -557,7 +559,9 @@ fn fs3RegisterFileSink(ctx: *WasiP2Ctx, fd: wasi_p1.Fd, data_handle: u32, pos: u
         break :blk end.shared;
     };
     const fut = try async_mod.newFuturePair(&ctx.streams, &ctx.shared, null);
-    try ctx.host_file_streams.put(ctx.alloc, shared_id, .{ .fd = fd, .pos = pos, .result_future = fut.readable });
+    var role = sink;
+    role.result_future = fut.readable;
+    try ctx.host_file_streams.put(ctx.alloc, shared_id, role);
     try ctx.host_result_futures.put(ctx.alloc, fut.readable, null);
     try fs3DrainParkedWrite(ctx, shared_id);
     return fut.readable;
@@ -576,8 +580,11 @@ fn fs3DrainParkedWrite(ctx: *WasiP2Ctx, shared_id: u32) WasiP2Error!void {
     const pw = ctx.pending_writes.get(pending.waitable) orelse return;
     const role = ctx.host_file_streams.getPtr(shared_id) orelse return;
     const mem = try ctx.memory();
-    const bytes = try mem.sliceAt(pw.ptr, pw.count * pw.elem_size);
-    const errno = wasi_fd.pwriteSlice(ctx.host, role.fd, bytes, role.pos);
+    const bytes = try mem.sliceAt(pw.ptr, try ctx_mod.streamSpan(pw.count, pw.elem_size));
+    const errno = if (role.append)
+        wasi_fd.appendSlice(ctx.host, role.fd, bytes)
+    else
+        wasi_fd.pwriteSlice(ctx.host, role.fd, bytes, role.pos);
     const writer = try ctx.streams.get(pending.waitable);
     if (errno != .success) {
         _ = try fs3FailFileStream(ctx, writer, role, errno);
@@ -744,7 +751,7 @@ fn fs3DirStreamRead(ctx: *WasiP2Ctx, state_index: u32, end: *async_mod.StreamFut
             @memcpy(dest, src);
         }
         const rec = ptr + filled * 24;
-        const p1_ft: wasi_p1.Filetype = @enumFromInt(d_type);
+        const p1_ft: wasi_p1.Filetype = @fromBackingInt(@intCast(d_type));
         try writeFs3DescriptorType(mem, rec, p1_ft);
         try mem.write(rec + 16, name_ptr);
         try mem.write(rec + 20, d_namlen);
@@ -862,9 +869,10 @@ fn sock3IsAnyAddr(addr: std.Io.net.IpAddress) bool {
 fn sock3TcpCreate(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
+    ctxRequireNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
     if (family > 1) return writeSock3Err(mem, retptr, 4, error.InvalidArgument);
     const idx: u32 = @intCast(ctx.tcp_sockets.items.len);
-    ctx.tcp_sockets.append(ctx.alloc, p2sock.TcpSocket.create(@enumFromInt(family))) catch return WasiP2Error.OutOfMemory;
+    ctx.tcp_sockets.append(ctx.alloc, p2sock.TcpSocket.create(@fromBackingInt(@intCast(family)))) catch return WasiP2Error.OutOfMemory;
     const handle = try ctx.resources.new(WasiP2Ctx.TCP_SOCKET_RT, idx);
     try mem.write(retptr, @as(u8, 0));
     try mem.write(retptr + 4, handle);
@@ -880,6 +888,7 @@ fn sock3TcpBind(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: u32
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try sock3TcpSelf(ctx, self);
+    ctxRequireNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     if (sock3IsMulticastOrBroadcast(addr) or sock3IsV4MappedV6(addr))
@@ -909,6 +918,10 @@ fn sock3TcpConnect(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
         return SUBTASK_RETURNED;
     }
     const sock = try sock3TcpSelf(ctx, self);
+    ctxRequireNetwork(ctx) catch |e| {
+        try writeSock3UnitResult(mem, retptr, e);
+        return SUBTASK_RETURNED;
+    };
     const io = try ctxIo(ctx);
     // Explicitly bound (the 0.3 `bind` → `connect` transition) takes the
     // raw bound-connect composition; everything else the std connect.
@@ -950,7 +963,7 @@ fn readSock3AddrVariant(mem: Memory, base: u32) WasiP2Error!?std.Io.net.IpAddres
             const flow = try mem.read(u32, pay + 4);
             var bytes: [16]u8 = undefined;
             for (0..8) |i| {
-                const seg = try mem.read(u16, pay + 8 + @as(u32, @intCast(i * 2)));
+                const seg = try mem.readElem(u16, pay + 8, @intCast(i));
                 bytes[i * 2] = @intCast(seg >> 8);
                 bytes[i * 2 + 1] = @truncate(seg);
             }
@@ -968,6 +981,7 @@ fn sock3TcpListen(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
     const rep = try ctx.resources.rep(WasiP2Ctx.TCP_SOCKET_RT, self);
     {
         const sock = try ctxTcpSocket(ctx, rep);
+        ctxRequireNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
         const io = try ctxIo(ctx);
         sock.listenNow(io) catch |e| return writeSock3Err(mem, retptr, 4, e);
     }
@@ -1060,7 +1074,7 @@ fn sock3DrainParkedTcpWrite(ctx: *WasiP2Ctx, shared_id: u32) WasiP2Error!void {
     const pw = ctx.pending_writes.get(pending.waitable) orelse return;
     const role = ctx.host_tcp_tx.get(shared_id) orelse return;
     const mem = try ctx.memory();
-    const bytes = try mem.sliceAt(pw.ptr, pw.count * pw.elem_size);
+    const bytes = try mem.sliceAt(pw.ptr, try ctx_mod.streamSpan(pw.count, pw.elem_size));
     const sock = try ctxTcpSocket(ctx, role.rep);
     const io = try ctxIo(ctx);
     var off: usize = 0;
@@ -1136,7 +1150,7 @@ fn sock3TcpIsListening(caller: *Caller, self: u32) WasiP2Error!u32 {
 fn sock3TcpFamily(caller: *Caller, self: u32) WasiP2Error!u32 {
     const ctx = caller.data(WasiP2Ctx);
     const sock = try sock3TcpSelf(ctx, self);
-    return @intFromEnum(sock.family);
+    return @backingInt(sock.family);
 }
 
 fn sock3TcpSetBacklog(caller: *Caller, self: u32, value: u64, retptr: u32) WasiP2Error!void {
@@ -1274,9 +1288,10 @@ fn sock3TcpSndbufSet(caller: *Caller, self: u32, value_raw: i64, retptr: u32) Wa
 fn sock3UdpCreate(caller: *Caller, family: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
+    ctxRequireNetwork(ctx) catch |e| return writeSock3Err(mem, retptr, 4, e);
     if (family > 1) return writeSock3Err(mem, retptr, 4, error.InvalidArgument);
     const idx: u32 = @intCast(ctx.udp_sockets.items.len);
-    ctx.udp_sockets.append(ctx.alloc, p2sock.UdpSocket.create(@enumFromInt(family))) catch return WasiP2Error.OutOfMemory;
+    ctx.udp_sockets.append(ctx.alloc, p2sock.UdpSocket.create(@fromBackingInt(@intCast(family)))) catch return WasiP2Error.OutOfMemory;
     const handle = try ctx.resources.new(WasiP2Ctx.UDP_SOCKET3_RT, idx);
     try mem.write(retptr, @as(u8, 0));
     try mem.write(retptr + 4, handle);
@@ -1290,6 +1305,7 @@ fn sock3UdpBind(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: u32
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try sock3UdpSelf(ctx, self);
+    ctxRequireNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     if (sock3IsMulticastOrBroadcast(addr) or sock3IsV4MappedV6(addr))
@@ -1302,6 +1318,7 @@ fn sock3UdpConnect(caller: *Caller, self: u32, disc: u32, p0: u32, p1: u32, p2: 
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
     const sock = try sock3UdpSelf(ctx, self);
+    ctxRequireNetwork(ctx) catch |e| return writeSock3UnitResult(mem, retptr, e);
     const addr = decodeIpSocketAddress(disc, .{ p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10 }) orelse
         return writeSock3UnitResult(mem, retptr, error.InvalidArgument);
     if (sock3IsMulticastOrBroadcast(addr) or sock3IsAnyAddr(addr) or sock3IsV4MappedV6(addr) or switch (addr) {
@@ -1344,6 +1361,10 @@ fn sock3UdpSend(caller: *Caller, argsptr: u32, retptr: u32) WasiP2Error!u32 {
     const data_len = try mem.read(u32, argsptr + 8);
     const has_remote = (try mem.read(u8, argsptr + 12)) != 0;
     const sock = try sock3UdpSelf(ctx, self);
+    ctxRequireNetwork(ctx) catch |e| {
+        try writeSock3UnitResult(mem, retptr, e);
+        return SUBTASK_RETURNED;
+    };
     const dest: std.Io.net.IpAddress = blk: {
         if (has_remote) {
             const a = (try readSock3AddrVariant(mem, argsptr + 16)) orelse {
@@ -1416,7 +1437,7 @@ fn sock3UdpReceive(caller: *Caller, self: u32, retptr: u32) WasiP2Error!u32 {
         .subtask_state = .started,
     });
     try ctx.blocked_udp_receives.put(ctx.alloc, h, .{ .rep = rep, .retptr = retptr });
-    return @intFromEnum(async_mod.SubtaskState.started) | (h << 4);
+    return @backingInt(async_mod.SubtaskState.started) | (h << 4);
 }
 
 /// The receive proper: recvfrom into a fresh guest buffer + marshal the
@@ -1445,832 +1466,11 @@ fn sock3UdpReceiveComplete(ctx: *WasiP2Ctx, rep: u32, retptr: u32) WasiP2Error!v
             try mem.write(retptr + 20, a.flow);
             for (0..8) |i| {
                 const seg: u16 = (@as(u16, a.bytes[i * 2]) << 8) | a.bytes[i * 2 + 1];
-                try mem.write(retptr + 24 + @as(u32, @intCast(i * 2)), seg);
+                try mem.writeElem(retptr + 24, @intCast(i), seg);
             }
             try mem.write(retptr + 40, @as(u32, 0)); // scope-id
         },
     }
-}
-
-// ============================================================
-// wasi:http/types@0.3.0 (ADR-0205 phase D)
-// ============================================================
-// The `fields` resource: data model in src/wasi/p3_http.zig; these
-// trampolines marshal guest memory. Canonical shapes: field-name = string
-// (ptr,len), field-value = list<u8> (ptr,len), entries/copy-all elems =
-// (name_ptr, name_len, val_ptr, val_len) 16 B; `result<_, header-error>` =
-// disc u8@0, err variant disc u8@4, `other`'s option<string> none u8@8.
-
-fn ctxHttpFields(ctx: *WasiP2Ctx, rep: u32) WasiP2Error!*p3http.HttpFields {
-    if (rep >= ctx.http_fields.items.len) return WasiP2Error.InvalidHandle;
-    return &ctx.http_fields.items[rep];
-}
-
-fn http3FieldsSelf(ctx: *WasiP2Ctx, self: u32) WasiP2Error!*p3http.HttpFields {
-    const rep = ctx.resources.rep(WasiP2Ctx.HTTP_FIELDS_RT, self) catch
-        try ctx.resources.rep(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, self);
-    return ctxHttpFields(ctx, rep);
-}
-
-fn http3MintFields(ctx: *WasiP2Ctx, fields: p3http.HttpFields) WasiP2Error!u32 {
-    const idx: u32 = @intCast(ctx.http_fields.items.len);
-    ctx.http_fields.append(ctx.alloc, fields) catch return WasiP2Error.OutOfMemory;
-    return ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_RT, idx);
-}
-
-/// `result<_, header-error>` (ok = null).
-fn writeHeaderErrResult(mem: Memory, retptr: u32, e: ?p3http.FieldsError) WasiP2Error!void {
-    if (e) |err| {
-        try mem.write(retptr, @as(u8, 1));
-        try mem.write(retptr + 4, p3http.headerErrorOrdinal(err));
-        try mem.write(retptr + 8, @as(u8, 0)); // other's option<string>: none
-    } else {
-        try mem.write(retptr, @as(u8, 0));
-    }
-}
-
-fn http3FieldsNew(caller: *Caller) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    return http3MintFields(ctx, .{});
-}
-
-fn http3FieldsFromList(caller: *Caller, entries_ptr: u32, entries_len: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    var fields: p3http.HttpFields = .{};
-    var i: u32 = 0;
-    while (i < entries_len) : (i += 1) {
-        const rec = entries_ptr + i * 16;
-        const name = try mem.sliceAt(try mem.read(u32, rec), try mem.read(u32, rec + 4));
-        const value = try mem.sliceAt(try mem.read(u32, rec + 8), try mem.read(u32, rec + 12));
-        if (dbg.on("async.host")) std.debug.print("[host] fields.from-list [{d}] name='{s}' value='{s}'\n", .{ i, name, value });
-        fields.appendChecked(ctx.alloc, name, value) catch |e| {
-            fields.deinit(ctx.alloc);
-            try mem.write(retptr, @as(u8, 1));
-            try mem.write(retptr + 4, p3http.headerErrorOrdinal(e));
-            try mem.write(retptr + 8, @as(u8, 0));
-            return;
-        };
-    }
-    const handle = try http3MintFields(ctx, fields);
-    try mem.write(retptr, @as(u8, 0));
-    try mem.write(retptr + 4, handle);
-}
-
-/// Marshal one nested byte blob (string / list<u8>) into its OWN guest
-/// allocation. Nested lists must NOT share the outer table's block: the
-/// guest's lift takes per-element buffer OWNERSHIP (Vec::from_raw_parts)
-/// and frees the outer table separately — a packed single block gets
-/// recycled by the guest allocator mid-lift, corrupting the data. A
-/// zero-length blob writes a 4-aligned dangling pointer (the guest never
-/// dereferences or frees a capacity-0 buffer).
-fn http3AllocBlob(ctx: *WasiP2Ctx, mem: Memory, bytes: []const u8) WasiP2Error!u32 {
-    if (bytes.len == 0) return 4;
-    const p = try ctx.reallocGuest(@intCast(bytes.len), 1);
-    const dest = try mem.sliceAt(p, @intCast(bytes.len));
-    @memcpy(dest, bytes);
-    return p;
-}
-
-/// Marshal `list<field-value>`: the elem table is one allocation, each
-/// value another (see `http3AllocBlob`); (ptr,len) lands at `retptr`.
-fn http3WriteValueList(ctx: *WasiP2Ctx, mem: Memory, retptr: u32, values: []const []const u8) WasiP2Error!void {
-    const base = if (values.len == 0) 4 else try ctx.reallocGuest(@intCast(values.len * 8), 4);
-    for (values, 0..) |v, i| {
-        const p = try http3AllocBlob(ctx, mem, v);
-        const rec = base + @as(u32, @intCast(i * 8));
-        try mem.write(rec, p);
-        try mem.write(rec + 4, @as(u32, @intCast(v.len)));
-    }
-    try mem.write(retptr, base);
-    try mem.write(retptr + 4, @as(u32, @intCast(values.len)));
-}
-
-fn http3FieldsGet(caller: *Caller, self: u32, name_ptr: u32, name_len: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const fields = try http3FieldsSelf(ctx, self);
-    const name = try mem.sliceAt(name_ptr, name_len);
-    var values: std.ArrayList([]const u8) = .empty;
-    defer values.deinit(ctx.alloc);
-    fields.get(&values, ctx.alloc, name) catch return WasiP2Error.OutOfMemory;
-    try http3WriteValueList(ctx, mem, retptr, values.items);
-}
-
-fn http3FieldsHas(caller: *Caller, self: u32, name_ptr: u32, name_len: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const fields = try http3FieldsSelf(ctx, self);
-    const name = try mem.sliceAt(name_ptr, name_len);
-    return @intFromBool(fields.has(name));
-}
-
-fn http3FieldsSet(caller: *Caller, self: u32, name_ptr: u32, name_len: u32, values_ptr: u32, values_len: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const fields = try http3FieldsSelf(ctx, self);
-    const name = try mem.sliceAt(name_ptr, name_len);
-    var values: std.ArrayList([]const u8) = .empty;
-    defer values.deinit(ctx.alloc);
-    var i: u32 = 0;
-    while (i < values_len) : (i += 1) {
-        const rec = values_ptr + i * 8;
-        const v = try mem.sliceAt(try mem.read(u32, rec), try mem.read(u32, rec + 4));
-        values.append(ctx.alloc, v) catch return WasiP2Error.OutOfMemory;
-    }
-    fields.set(ctx.alloc, name, values.items) catch |e| return writeHeaderErrResult(mem, retptr, e);
-    try writeHeaderErrResult(mem, retptr, null);
-}
-
-fn http3FieldsDelete(caller: *Caller, self: u32, name_ptr: u32, name_len: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const fields = try http3FieldsSelf(ctx, self);
-    const name = try mem.sliceAt(name_ptr, name_len);
-    fields.delete(ctx.alloc, name) catch |e| return writeHeaderErrResult(mem, retptr, e);
-    try writeHeaderErrResult(mem, retptr, null);
-}
-
-fn http3FieldsGetAndDelete(caller: *Caller, self: u32, name_ptr: u32, name_len: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const fields = try http3FieldsSelf(ctx, self);
-    const name = try mem.sliceAt(name_ptr, name_len);
-    var out: std.ArrayList([]u8) = .empty;
-    defer {
-        for (out.items) |v| ctx.alloc.free(v);
-        out.deinit(ctx.alloc);
-    }
-    fields.getAndDelete(&out, ctx.alloc, name) catch |e| {
-        // result<list<field-value>, header-error> err: disc@0, err disc@4,
-        // other's option none@8 (same offsets as the unit form).
-        return writeHeaderErrResult(mem, retptr, e);
-    };
-    try mem.write(retptr, @as(u8, 0));
-    try http3WriteValueList(ctx, mem, retptr + 4, out.items);
-}
-
-fn http3FieldsAppend(caller: *Caller, self: u32, name_ptr: u32, name_len: u32, value_ptr: u32, value_len: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const fields = try http3FieldsSelf(ctx, self);
-    const name = try mem.sliceAt(name_ptr, name_len);
-    const value = try mem.sliceAt(value_ptr, value_len);
-    fields.append(ctx.alloc, name, value) catch |e| return writeHeaderErrResult(mem, retptr, e);
-    try writeHeaderErrResult(mem, retptr, null);
-}
-
-fn http3FieldsCopyAll(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const fields = try http3FieldsSelf(ctx, self);
-    // Elem table = one allocation; each name string and value list its own
-    // (per-element buffer ownership — see http3AllocBlob).
-    const items = fields.entries.items;
-    const base = if (items.len == 0) 4 else try ctx.reallocGuest(@intCast(items.len * 16), 4);
-    for (items, 0..) |p, i| {
-        const np = try http3AllocBlob(ctx, mem, p.name);
-        const vp = try http3AllocBlob(ctx, mem, p.value);
-        const rec = base + @as(u32, @intCast(i * 16));
-        try mem.write(rec, np);
-        try mem.write(rec + 4, @as(u32, @intCast(p.name.len)));
-        try mem.write(rec + 8, vp);
-        try mem.write(rec + 12, @as(u32, @intCast(p.value.len)));
-    }
-    try mem.write(retptr, base);
-    try mem.write(retptr + 4, @as(u32, @intCast(items.len)));
-}
-
-fn http3FieldsClone(caller: *Caller, self: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const src = try http3FieldsSelf(ctx, self);
-    var copy: p3http.HttpFields = .{};
-    src.cloneInto(ctx.alloc, &copy) catch {
-        copy.deinit(ctx.alloc);
-        return WasiP2Error.OutOfMemory;
-    };
-    return http3MintFields(ctx, copy);
-}
-
-// -- request / response / request-options (ADR-0205 phase D-2) --
-
-/// Release a stream/future end TRANSFERRED into a request/response at
-/// `new` time (the guest's own handle moved to the host): the peer must
-/// observe DROPPED or its writer task never completes.
-pub fn http3DropTransferredEnd(ctx: *WasiP2Ctx, handle: u32) void {
-    if (handle == 0) return;
-    _ = ctx.host_result_futures.remove(handle);
-    _ = ctx.pending_reads.remove(handle);
-    // EXEMPT-FALLBACK: destructor — a stale/already-dropped end is benign (D-568)
-    async_mod.dropEndGuarded(&ctx.streams, &ctx.shared, handle) catch {};
-}
-
-fn http3RequestSelf(ctx: *WasiP2Ctx, self: u32) WasiP2Error!*p3http.HttpRequest {
-    const rep = try ctx.resources.rep(WasiP2Ctx.HTTP_REQUEST_RT, self);
-    if (rep >= ctx.http_requests.items.len) return WasiP2Error.InvalidHandle;
-    return &ctx.http_requests.items[rep];
-}
-
-fn http3ReqoptsSelf(ctx: *WasiP2Ctx, self: u32) WasiP2Error!*p3http.HttpRequestOptions {
-    const rep = ctx.resources.rep(WasiP2Ctx.HTTP_REQOPTS_RT, self) catch
-        try ctx.resources.rep(WasiP2Ctx.HTTP_REQOPTS_VIEW_RT, self);
-    if (rep >= ctx.http_reqopts.items.len) return WasiP2Error.InvalidHandle;
-    return &ctx.http_reqopts.items[rep];
-}
-
-fn http3ResponseSelf(ctx: *WasiP2Ctx, self: u32) WasiP2Error!*p3http.HttpResponse {
-    const rep = try ctx.resources.rep(WasiP2Ctx.HTTP_RESPONSE_RT, self);
-    if (rep >= ctx.http_responses.items.len) return WasiP2Error.InvalidHandle;
-    return &ctx.http_responses.items[rep];
-}
-
-/// `request.new` (headers, option<stream<u8>>, trailers future,
-/// option<own<request-options>>, retptr) — consumes the headers (and
-/// options) own handles: their storage now belongs to the request and both
-/// become immutable. Returns tuple<request, future<result<_, error-code>>>
-/// at retptr; the transmission future stays unresolved until a send.
-fn http3RequestNew(caller: *Caller, headers: u32, contents_disc: u32, contents: u32, trailers_fut: u32, opts_disc: u32, opts: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const headers_rep = try ctx.resources.rep(WasiP2Ctx.HTTP_FIELDS_RT, headers);
-    (try ctxHttpFields(ctx, headers_rep)).immutable = true;
-    _ = try ctx.resources.drop(WasiP2Ctx.HTTP_FIELDS_RT, headers);
-    var options_rep: ?u32 = null;
-    if (opts_disc != 0) {
-        const orep = try ctx.resources.rep(WasiP2Ctx.HTTP_REQOPTS_RT, opts);
-        (try http3ReqoptsSelf(ctx, opts)).immutable = true;
-        _ = try ctx.resources.drop(WasiP2Ctx.HTTP_REQOPTS_RT, opts);
-        options_rep = orep;
-    }
-    const idx: u32 = @intCast(ctx.http_requests.items.len);
-    ctx.http_requests.append(ctx.alloc, .{
-        .headers_rep = headers_rep,
-        .options_rep = options_rep,
-        .contents_stream = if (contents_disc != 0) contents else null,
-        .trailers_future = trailers_fut,
-    }) catch return WasiP2Error.OutOfMemory;
-    const handle = try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, idx);
-    const fut = try async_mod.newFuturePair(&ctx.streams, &ctx.shared, null);
-    try mem.write(retptr, handle);
-    try mem.write(retptr + 4, fut.readable);
-}
-
-fn http3RequestGetMethod(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    switch (req.method) {
-        .other => |s| {
-            try mem.write(retptr, @as(u8, 9));
-            const p = try http3AllocBlob(ctx, mem, s);
-            try mem.write(retptr + 4, p);
-            try mem.write(retptr + 8, @as(u32, @intCast(s.len)));
-        },
-        else => try mem.write(retptr, @as(u8, @intFromEnum(std.meta.activeTag(req.method)))),
-    }
-}
-
-fn http3RequestSetMethod(caller: *Caller, self: u32, disc: u32, ptr: u32, len: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    if (disc < 9) {
-        req.method.deinit(ctx.alloc);
-        req.method = switch (disc) {
-            0 => .get,
-            1 => .head,
-            2 => .post,
-            3 => .put,
-            4 => .delete,
-            5 => .connect,
-            6 => .options,
-            7 => .trace,
-            8 => .patch,
-            else => unreachable,
-        };
-        return 0;
-    }
-    const name = try mem.sliceAt(ptr, len);
-    if (!p3http.validMethod(name)) return 1;
-    // other("GET") etc. normalizes to the enum case (wasi-http#194).
-    inline for (p3http.Method.known_names) |k| {
-        if (std.mem.eql(u8, name, k.name)) {
-            req.method.deinit(ctx.alloc);
-            req.method = @unionInit(p3http.Method, @tagName(k.tag), {});
-            return 0;
-        }
-    }
-    const copy = ctx.alloc.dupe(u8, name) catch return WasiP2Error.OutOfMemory;
-    req.method.deinit(ctx.alloc);
-    req.method = .{ .other = copy };
-    return 0;
-}
-
-/// Write `option<string>` (disc u8@0, ptr@4, len@8) from an optional slice.
-fn http3WriteOptString(ctx: *WasiP2Ctx, mem: Memory, retptr: u32, s: ?[]const u8) WasiP2Error!void {
-    if (s) |str| {
-        try mem.write(retptr, @as(u8, 1));
-        const p = try http3AllocBlob(ctx, mem, str);
-        try mem.write(retptr + 4, p);
-        try mem.write(retptr + 8, @as(u32, @intCast(str.len)));
-    } else {
-        try mem.write(retptr, @as(u8, 0));
-    }
-}
-
-/// Store an optional validated string field (dupe + free old).
-fn http3SetOptString(ctx: *WasiP2Ctx, slot: *?[]u8, s: ?[]const u8) WasiP2Error!void {
-    if (slot.*) |old| ctx.alloc.free(old);
-    slot.* = if (s) |str| ctx.alloc.dupe(u8, str) catch return WasiP2Error.OutOfMemory else null;
-}
-
-fn http3RequestGetPwq(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    try http3WriteOptString(ctx, mem, retptr, req.path_with_query);
-}
-
-fn http3RequestSetPwq(caller: *Caller, self: u32, disc: u32, ptr: u32, len: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    if (disc == 0) {
-        try http3SetOptString(ctx, &req.path_with_query, null);
-        return 0;
-    }
-    const s = try mem.sliceAt(ptr, len);
-    if (!p3http.validPathWithQuery(s)) return 1;
-    // The corpus pins "" → "/" (an empty path serializes as "/").
-    try http3SetOptString(ctx, &req.path_with_query, if (s.len == 0) "/" else s);
-    return 0;
-}
-
-fn http3RequestGetScheme(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    const sc = req.scheme orelse {
-        try mem.write(retptr, @as(u8, 0));
-        return;
-    };
-    try mem.write(retptr, @as(u8, 1));
-    switch (sc) {
-        .http => try mem.write(retptr + 4, @as(u8, 0)),
-        .https => try mem.write(retptr + 4, @as(u8, 1)),
-        .other => |s| {
-            try mem.write(retptr + 4, @as(u8, 2));
-            const p = try http3AllocBlob(ctx, mem, s);
-            try mem.write(retptr + 8, p);
-            try mem.write(retptr + 12, @as(u32, @intCast(s.len)));
-        },
-    }
-}
-
-fn http3RequestSetScheme(caller: *Caller, self: u32, opt_disc: u32, scheme_disc: u32, ptr: u32, len: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    if (opt_disc == 0) {
-        if (req.scheme) |*old| old.deinit(ctx.alloc);
-        req.scheme = null;
-        return 0;
-    }
-    var next: p3http.Scheme = undefined;
-    switch (scheme_disc) {
-        0 => next = .http,
-        1 => next = .https,
-        else => {
-            const s = try mem.sliceAt(ptr, len);
-            if (!p3http.validScheme(s)) return 1;
-            // other("http"/"https") normalizes to the enum case (#194).
-            if (std.mem.eql(u8, s, "http")) {
-                next = .http;
-            } else if (std.mem.eql(u8, s, "https")) {
-                next = .https;
-            } else {
-                next = .{ .other = ctx.alloc.dupe(u8, s) catch return WasiP2Error.OutOfMemory };
-            }
-        },
-    }
-    if (req.scheme) |*old| old.deinit(ctx.alloc);
-    req.scheme = next;
-    return 0;
-}
-
-fn http3RequestGetAuthority(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    try http3WriteOptString(ctx, mem, retptr, req.authority);
-}
-
-fn http3RequestSetAuthority(caller: *Caller, self: u32, disc: u32, ptr: u32, len: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    if (disc == 0) {
-        try http3SetOptString(ctx, &req.authority, null);
-        return 0;
-    }
-    const s = try mem.sliceAt(ptr, len);
-    if (!p3http.validAuthority(s)) return 1;
-    try http3SetOptString(ctx, &req.authority, s);
-    return 0;
-}
-
-fn http3RequestGetOptions(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, self);
-    if (req.options_rep) |orep| {
-        const h = try ctx.resources.new(WasiP2Ctx.HTTP_REQOPTS_VIEW_RT, orep);
-        try mem.write(retptr, @as(u8, 1));
-        try mem.write(retptr + 4, h);
-    } else {
-        try mem.write(retptr, @as(u8, 0));
-    }
-}
-
-fn http3RequestGetHeaders(caller: *Caller, self: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const req = try http3RequestSelf(ctx, self);
-    return ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, req.headers_rep);
-}
-
-/// `response.new` (headers, option<stream<u8>>, trailers future, retptr) →
-/// tuple<response, future<result<_, error-code>>>.
-fn http3ResponseNew(caller: *Caller, headers: u32, contents_disc: u32, contents: u32, trailers_fut: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const headers_rep = try ctx.resources.rep(WasiP2Ctx.HTTP_FIELDS_RT, headers);
-    (try ctxHttpFields(ctx, headers_rep)).immutable = true;
-    _ = try ctx.resources.drop(WasiP2Ctx.HTTP_FIELDS_RT, headers);
-    const idx: u32 = @intCast(ctx.http_responses.items.len);
-    ctx.http_responses.append(ctx.alloc, .{
-        .headers_rep = headers_rep,
-        .contents_stream = if (contents_disc != 0) contents else null,
-        .trailers_future = trailers_fut,
-    }) catch return WasiP2Error.OutOfMemory;
-    const handle = try ctx.resources.new(WasiP2Ctx.HTTP_RESPONSE_RT, idx);
-    const fut = try async_mod.newFuturePair(&ctx.streams, &ctx.shared, null);
-    try mem.write(retptr, handle);
-    try mem.write(retptr + 4, fut.readable);
-}
-
-fn http3ResponseGetStatus(caller: *Caller, self: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    return (try http3ResponseSelf(ctx, self)).status;
-}
-
-fn http3ResponseSetStatus(caller: *Caller, self: u32, status: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const resp = try http3ResponseSelf(ctx, self);
-    // A valid HTTP status code is 100..=599.
-    if (status < 100 or status > 599) return 1;
-    resp.status = @intCast(status);
-    return 0;
-}
-
-fn http3ResponseGetHeaders(caller: *Caller, self: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const resp = try http3ResponseSelf(ctx, self);
-    return ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, resp.headers_rep);
-}
-
-fn http3ReqoptsNew(caller: *Caller) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const idx: u32 = @intCast(ctx.http_reqopts.items.len);
-    ctx.http_reqopts.append(ctx.alloc, .{}) catch return WasiP2Error.OutOfMemory;
-    return ctx.resources.new(WasiP2Ctx.HTTP_REQOPTS_RT, idx);
-}
-
-/// `option<duration>`: disc u8@0, u64 value@8 (align 8).
-fn http3WriteOptDuration(mem: Memory, retptr: u32, v: ?u64) WasiP2Error!void {
-    if (v) |ns| {
-        try mem.write(retptr, @as(u8, 1));
-        try mem.write(retptr + 8, ns);
-    } else {
-        try mem.write(retptr, @as(u8, 0));
-    }
-}
-
-/// `result<_, request-options-error>`: disc@0; err variant disc@4 (0 =
-/// not-supported, 1 = immutable, 2 = other), other's option none@8.
-fn http3WriteReqoptsSetResult(mem: Memory, retptr: u32, immutable: bool) WasiP2Error!void {
-    if (immutable) {
-        try mem.write(retptr, @as(u8, 1));
-        try mem.write(retptr + 4, @as(u8, 1));
-        try mem.write(retptr + 8, @as(u8, 0));
-    } else {
-        try mem.write(retptr, @as(u8, 0));
-    }
-}
-
-fn http3ReqoptsConnectGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    try http3WriteOptDuration(try ctxMemory(caller), retptr, (try http3ReqoptsSelf(ctx, self)).connect_timeout_ns);
-}
-
-fn http3ReqoptsConnectSet(caller: *Caller, self: u32, disc: u32, val: i64, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const o = try http3ReqoptsSelf(ctx, self);
-    if (!o.immutable) o.connect_timeout_ns = if (disc != 0) @bitCast(val) else null;
-    try http3WriteReqoptsSetResult(mem, retptr, o.immutable);
-}
-
-fn http3ReqoptsFirstByteGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    try http3WriteOptDuration(try ctxMemory(caller), retptr, (try http3ReqoptsSelf(ctx, self)).first_byte_timeout_ns);
-}
-
-fn http3ReqoptsFirstByteSet(caller: *Caller, self: u32, disc: u32, val: i64, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const o = try http3ReqoptsSelf(ctx, self);
-    if (!o.immutable) o.first_byte_timeout_ns = if (disc != 0) @bitCast(val) else null;
-    try http3WriteReqoptsSetResult(mem, retptr, o.immutable);
-}
-
-fn http3ReqoptsBetweenBytesGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    try http3WriteOptDuration(try ctxMemory(caller), retptr, (try http3ReqoptsSelf(ctx, self)).between_bytes_timeout_ns);
-}
-
-fn http3ReqoptsBetweenBytesSet(caller: *Caller, self: u32, disc: u32, val: i64, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const o = try http3ReqoptsSelf(ctx, self);
-    if (!o.immutable) o.between_bytes_timeout_ns = if (disc != 0) @bitCast(val) else null;
-    try http3WriteReqoptsSetResult(mem, retptr, o.immutable);
-}
-
-/// `[static]request.consume-body` (this, res future, retptr) →
-/// tuple<stream<u8>, future<result<option<trailers>, error-code>>>: hand
-/// out the stored body ends. A bodiless request gets an immediately-CLOSED
-/// stream (collect → empty) and, when no guest trailers future was
-/// transferred (harness-built requests), a host-resolved `ok(none)` one.
-/// Consumes `this` (handle slot only — headers/options views stay valid)
-/// and releases the guest's error-report future.
-fn http3RequestConsumeBody(caller: *Caller, this: u32, res_fut: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const req = try http3RequestSelf(ctx, this);
-    const contents = req.contents_stream orelse blk: {
-        const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
-        // Dropping the writable half closes the stream for the reader.
-        try async_mod.dropEndGuarded(&ctx.streams, &ctx.shared, pair.writable);
-        break :blk pair.readable;
-    };
-    const trailers = if (req.trailers_future != 0) req.trailers_future else blk: {
-        const fut = try async_mod.newFuturePair(&ctx.streams, &ctx.shared, null);
-        try ctx.host_trailer_ok_futures.put(ctx.alloc, fut.readable, {});
-        break :blk fut.readable;
-    };
-    req.contents_stream = null;
-    req.trailers_future = 0;
-    http3DropTransferredEnd(ctx, res_fut);
-    _ = try ctx.resources.drop(WasiP2Ctx.HTTP_REQUEST_RT, this);
-    try mem.write(retptr, contents);
-    try mem.write(retptr + 4, trailers);
-}
-
-/// `[static]response.consume-body` — the response-side mirror of the
-/// request form: hand out the stored body ends (host-built responses from
-/// `client.send` carry `host_body_bytes`-served streams; a bodiless one
-/// gets a CLOSED stream and a host-resolved `ok(none)` trailers future).
-fn http3ResponseConsumeBody(caller: *Caller, this: u32, res_fut: u32, retptr: u32) WasiP2Error!void {
-    const ctx = caller.data(WasiP2Ctx);
-    const mem = try ctxMemory(caller);
-    const resp = try http3ResponseSelf(ctx, this);
-    const contents = resp.contents_stream orelse blk: {
-        const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
-        try async_mod.dropEndGuarded(&ctx.streams, &ctx.shared, pair.writable);
-        break :blk pair.readable;
-    };
-    const trailers = if (resp.trailers_future != 0) resp.trailers_future else blk: {
-        const fut = try async_mod.newFuturePair(&ctx.streams, &ctx.shared, null);
-        try ctx.host_trailer_ok_futures.put(ctx.alloc, fut.readable, {});
-        break :blk fut.readable;
-    };
-    resp.contents_stream = null;
-    resp.trailers_future = 0;
-    http3DropTransferredEnd(ctx, res_fut);
-    _ = try ctx.resources.drop(WasiP2Ctx.HTTP_RESPONSE_RT, this);
-    try mem.write(retptr, contents);
-    try mem.write(retptr + 4, trailers);
-}
-
-/// `[async-lower]wasi:http/client.send` (request, retptr): consumes the
-/// request handle and PARKS as a subtask — the request body is a guest
-/// stream fed by a guest writer task, so the blocking exchange can only
-/// run once the guest closes it (`pollPendingClientSends`). A bodiless
-/// request resolves at the first poll (its shared is never written).
-fn http3ClientSend(caller: *Caller, request: u32, retptr: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const rep = try ctx.resources.rep(WasiP2Ctx.HTTP_REQUEST_RT, request);
-    _ = try ctx.resources.drop(WasiP2Ctx.HTTP_REQUEST_RT, request);
-    const h = try ctx.streams.add(.{
-        .kind = .subtask,
-        .side = .readable,
-        .elem_type = null,
-        .subtask_state = .started,
-    });
-    const pcs = ctx.alloc.create(PendingClientSend) catch return WasiP2Error.OutOfMemory;
-    pcs.* = .{ .req_rep = rep, .retptr = retptr, .subtask = h };
-    ctx.pending_client_sends.append(ctx.alloc, pcs) catch {
-        ctx.alloc.destroy(pcs);
-        return WasiP2Error.OutOfMemory;
-    };
-    const req = try ctxHttpRequest(ctx, rep);
-    if (req.contents_stream) |cs| {
-        const end = try ctx.streams.get(cs);
-        pcs.body_shared = end.shared;
-        try http3RegisterCaptureSink(ctx, end.shared, &pcs.body);
-    }
-    // Release the request's trailers future (the guest holds the writer and
-    // parks it; nothing reads request trailers on the client path) so its
-    // writer observes DROPPED. `resources.drop` here bypasses p2ResourceDrop,
-    // so the transferred-end release must be explicit.
-    http3DropTransferredEnd(ctx, req.trailers_future);
-    req.trailers_future = 0;
-    return @intFromEnum(async_mod.SubtaskState.started) | (h << 4);
-}
-
-fn ctxHttpRequest(ctx: *WasiP2Ctx, rep: u32) WasiP2Error!*p3http.HttpRequest {
-    if (rep >= ctx.http_requests.items.len) return WasiP2Error.InvalidHandle;
-    return &ctx.http_requests.items[rep];
-}
-
-/// Resolve parked `client.send`s whose request body is complete (the body
-/// stream's writer dropped — or no body at all): run the blocking HTTP
-/// exchange, mint the response resource, marshal the result, and flip the
-/// subtask to RETURNED (the timer-fire shape).
-pub fn pollPendingClientSends(self: *WasiP2Ctx) WasiP2Error!bool {
-    if (self.pending_client_sends.items.len == 0) return false;
-    var progressed = false;
-    var i: usize = 0;
-    while (i < self.pending_client_sends.items.len) {
-        const pcs = self.pending_client_sends.items[i];
-        const body_done = if (pcs.body_shared) |sid| blk: {
-            const sh = self.shared.get(sid) catch break :blk true;
-            break :blk switch (sh.*) {
-                .stream => |s| s.dropped,
-                .future, .subtask => true,
-            };
-        } else true;
-        if (!body_done) {
-            i += 1;
-            continue;
-        }
-        try http3PerformSend(self, pcs);
-        if (pcs.body_shared) |sid| _ = self.host_capture_sinks.remove(sid);
-        pcs.body.deinit(self.alloc);
-        self.alloc.destroy(pcs);
-        _ = self.pending_client_sends.orderedRemove(i);
-        progressed = true;
-    }
-    return progressed;
-}
-
-/// The blocking HTTP exchange for one resolved `client.send`: std.http
-/// Client against the request's scheme/authority/path, the response minted
-/// as a host-built resource (`host_body_bytes`-served body; trailers via
-/// the resolved-ok(none) future at consume-body). result<own<response>,
-/// error-code> marshals at retptr with payload offset 8 (error-code
-/// carries u64 cases).
-fn http3PerformSend(self: *WasiP2Ctx, pcs: *PendingClientSend) WasiP2Error!void {
-    const mem = try self.memory();
-    const io = try ctxIo(self);
-    const req = try ctxHttpRequest(self, pcs.req_rep);
-    const fail = struct {
-        fn write(m: Memory, retptr: u32, sub: *async_mod.StreamFutureEnd, h: u32) WasiP2Error!void {
-            try m.write(retptr, @as(u8, 1));
-            // error-code `internal-error(option<string>)` = ordinal 37, none.
-            try m.write(retptr + 8, @as(u8, 37));
-            try m.write(retptr + 16, @as(u8, 0));
-            sub.subtask_state = .returned;
-            sub.setPendingEvent(.{ .code = .subtask, .index = h, .payload = @intFromEnum(async_mod.SubtaskState.returned) });
-        }
-    };
-    const sub = try self.streams.get(pcs.subtask);
-    const authority = req.authority orelse return fail.write(mem, pcs.retptr, sub, pcs.subtask);
-    const path = req.path_with_query orelse "/";
-    const url = std.fmt.allocPrint(self.alloc, "http://{s}{s}", .{ authority, path }) catch return WasiP2Error.OutOfMemory;
-    defer self.alloc.free(url);
-    const uri = std.Uri.parse(url) catch return fail.write(mem, pcs.retptr, sub, pcs.subtask);
-    const method: std.http.Method = switch (req.method) {
-        .get => .GET,
-        .head => .HEAD,
-        .post => .POST,
-        .put => .PUT,
-        .delete => .DELETE,
-        .connect => .CONNECT,
-        .options => .OPTIONS,
-        .trace => .TRACE,
-        .patch => .PATCH,
-        .other => return fail.write(mem, pcs.retptr, sub, pcs.subtask),
-    };
-    // Request headers from the fields model; content-length is computed by
-    // the std client from the body.
-    var extra: std.ArrayList(std.http.Header) = .empty;
-    defer extra.deinit(self.alloc);
-    if (req.headers_rep < self.http_fields.items.len) {
-        for (self.http_fields.items[req.headers_rep].entries.items) |p| {
-            if (std.ascii.eqlIgnoreCase(p.name, "content-length")) continue;
-            extra.append(self.alloc, .{ .name = p.name, .value = p.value }) catch return WasiP2Error.OutOfMemory;
-        }
-    }
-    var client: std.http.Client = .{ .allocator = self.alloc, .io = io };
-    defer client.deinit();
-    var hreq = client.request(method, uri, .{ .extra_headers = extra.items }) catch return fail.write(mem, pcs.retptr, sub, pcs.subtask);
-    defer hreq.deinit();
-    hreq.sendBodyComplete(pcs.body.items) catch return fail.write(mem, pcs.retptr, sub, pcs.subtask);
-    var redirect_buf: [2048]u8 = undefined;
-    var hresp = hreq.receiveHead(&redirect_buf) catch return fail.write(mem, pcs.retptr, sub, pcs.subtask);
-
-    // Response headers → an immutable fields entry.
-    const fields_idx: u32 = @intCast(self.http_fields.items.len);
-    self.http_fields.append(self.alloc, .{}) catch return WasiP2Error.OutOfMemory;
-    var hit = hresp.head.iterateHeaders();
-    while (hit.next()) |hd| {
-        self.http_fields.items[fields_idx].appendChecked(self.alloc, hd.name, hd.value) catch continue;
-    }
-    self.http_fields.items[fields_idx].immutable = true;
-
-    // Response body → a host-served stream.
-    var transfer_buf: [4096]u8 = undefined;
-    const rdr = hresp.reader(&transfer_buf);
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(self.alloc);
-    while (true) {
-        const chunk = rdr.peekGreedy(1) catch |e| switch (e) {
-            error.EndOfStream => break,
-            else => return fail.write(mem, pcs.retptr, sub, pcs.subtask),
-        };
-        body.appendSlice(self.alloc, chunk) catch return WasiP2Error.OutOfMemory;
-        rdr.toss(chunk.len);
-    }
-    var contents: ?u32 = null;
-    if (body.items.len > 0) {
-        const pair = try async_mod.newStreamPair(&self.streams, &self.shared, null);
-        const shared_id = (try self.streams.get(pair.readable)).shared;
-        const copy = self.alloc.dupe(u8, body.items) catch return WasiP2Error.OutOfMemory;
-        try self.host_body_bytes.put(self.alloc, shared_id, .{ .data = copy });
-        contents = pair.readable;
-    }
-    const resp_idx: u32 = @intCast(self.http_responses.items.len);
-    self.http_responses.append(self.alloc, .{
-        .status = @intFromEnum(hresp.head.status),
-        .headers_rep = fields_idx,
-        .contents_stream = contents,
-    }) catch return WasiP2Error.OutOfMemory;
-    const handle = try self.resources.new(WasiP2Ctx.HTTP_RESPONSE_RT, resp_idx);
-    try mem.write(pcs.retptr, @as(u8, 0));
-    try mem.write(pcs.retptr + 8, handle);
-    // Re-fetch: newStreamPair/http_* appends above may have grown the
-    // streams table, dangling the `sub` pointer taken at entry.
-    const sub2 = try self.streams.get(pcs.subtask);
-    sub2.subtask_state = .returned;
-    sub2.setPendingEvent(.{ .code = .subtask, .index = pcs.subtask, .payload = @intFromEnum(async_mod.SubtaskState.returned) });
-}
-
-/// Register a harness capture sink for `shared_id`, draining a write that
-/// parked before registration (the guest's spawned body writer may run
-/// before the harness learns the response's stream id).
-pub fn http3RegisterCaptureSink(ctx: *WasiP2Ctx, shared_id: u32, cap: *std.ArrayList(u8)) WasiP2Error!void {
-    try ctx.host_capture_sinks.put(ctx.alloc, shared_id, cap);
-    const sh = try ctx.shared.get(shared_id);
-    const pending = switch (sh.*) {
-        .stream => |*st| st.pending orelse return,
-        .future, .subtask => return,
-    };
-    if (pending.side != .writable) return;
-    const pw = ctx.pending_writes.get(pending.waitable) orelse return;
-    const mem = try ctx.memory();
-    const bytes = try mem.sliceAt(pw.ptr, pw.count * pw.elem_size);
-    cap.appendSlice(ctx.alloc, bytes) catch return WasiP2Error.OutOfMemory;
-    const writer = try ctx.streams.get(pending.waitable);
-    writer.state = .idle;
-    writer.setPendingEvent(.{ .code = .stream_write, .index = pending.waitable, .payload = (async_mod.ReturnCode{ .completed = @intCast(pw.count) }).encode() });
-    switch (sh.*) {
-        .stream => |*st| st.pending = null,
-        .future, .subtask => {},
-    }
-    _ = ctx.pending_writes.remove(pending.waitable);
-}
-
-fn http3ReqoptsClone(caller: *Caller, self: u32) WasiP2Error!u32 {
-    const ctx = caller.data(WasiP2Ctx);
-    const src = (try http3ReqoptsSelf(ctx, self)).*;
-    const idx: u32 = @intCast(ctx.http_reqopts.items.len);
-    ctx.http_reqopts.append(ctx.alloc, .{
-        .connect_timeout_ns = src.connect_timeout_ns,
-        .first_byte_timeout_ns = src.first_byte_timeout_ns,
-        .between_bytes_timeout_ns = src.between_bytes_timeout_ns,
-    }) catch return WasiP2Error.OutOfMemory;
-    return ctx.resources.new(WasiP2Ctx.HTTP_REQOPTS_RT, idx);
 }
 
 fn sock3UdpLocalAddress(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
@@ -2292,7 +1492,7 @@ fn sock3UdpRemoteAddress(caller: *Caller, self: u32, retptr: u32) WasiP2Error!vo
 fn sock3UdpFamily(caller: *Caller, self: u32) WasiP2Error!u32 {
     const ctx = caller.data(WasiP2Ctx);
     const sock = try sock3UdpSelf(ctx, self);
-    return @intFromEnum(sock.family);
+    return @backingInt(sock.family);
 }
 
 fn sock3UdpHopGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
@@ -2347,10 +1547,14 @@ fn sock3ResolveAddresses(caller: *Caller, name_ptr: u32, name_len: u32, retptr: 
     const mem = try ctxMemory(caller);
     const name = try mem.sliceAt(name_ptr, name_len);
     var addrs: [32]std.Io.net.IpAddress = undefined;
-    const n = p2sock.resolveAddresses(try ctxIo(ctx), name, &addrs) catch |e| {
+    const n = blk: {
+        ctxRequireNetwork(ctx) catch |e| break :blk e;
+        break :blk p2sock.resolveAddresses(try ctxIo(ctx), name, &addrs);
+    } catch |e| {
         // ip-name-lookup has its OWN error-code variant (ordinals per its
         // WIT declaration order; `other(option<string>)` = 5, none).
         const code: u8 = switch (e) {
+            error.AccessDenied => 0,
             error.InvalidName => 1,
             error.NameUnresolvable => 2,
             error.TemporaryResolverFailure => 3,
@@ -2364,7 +1568,7 @@ fn sock3ResolveAddresses(caller: *Caller, name_ptr: u32, name_len: u32, retptr: 
     };
     // ok: list<ip-address>; ip-address variant = disc u8@0, payload@2
     // (ipv4 4×u8 / ipv6 8×u16-le) → elem size 18 align 2.
-    const base = try ctx.reallocGuest(@intCast(n * 18), 2);
+    const base = try ctx.reallocGuestArray(n, 18, 2);
     for (addrs[0..n], 0..) |a, i| {
         const elem_ptr = base + @as(u32, @intCast(i * 18));
         switch (a) {
@@ -2376,7 +1580,7 @@ fn sock3ResolveAddresses(caller: *Caller, name_ptr: u32, name_len: u32, retptr: 
                 try mem.write(elem_ptr, @as(u8, 1));
                 for (0..8) |j| {
                     const seg: u16 = (@as(u16, v.bytes[j * 2]) << 8) | v.bytes[j * 2 + 1];
-                    try mem.write(elem_ptr + 2 + @as(u32, @intCast(j * 2)), seg);
+                    try mem.writeElem(elem_ptr + 2, @intCast(j), seg);
                 }
             },
         }
@@ -2433,44 +1637,9 @@ pub fn registerP3Arms(lk: *Linker, module: []const u8, name: []const u8, op: ada
         // The async-func sockets surface (connect / udp send / udp receive /
         // resolve-addresses) arrives ASYNC-lowered — sync lowers unreached.
         .sock3_tcp_connect, .sock3_udp_send, .sock3_udp_receive, .sock3_resolve_addresses => return error.UnsupportedWasiImport,
-        // wasi:http/types@0.3.0 `fields` (sync plain funcs; ADR-0205 phase D).
-        .http3_fields_new => try defineMapped(lk, module, name, ctx, fn (*Caller) WasiP2Error!u32, http3FieldsNew, mapGuestFault),
-        .http3_fields_from_list => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32) WasiP2Error!void, http3FieldsFromList, mapGuestFault),
-        .http3_fields_get => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32) WasiP2Error!void, http3FieldsGet, mapGuestFault),
-        .http3_fields_has => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32) WasiP2Error!u32, http3FieldsHas, mapGuestFault),
-        .http3_fields_set => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32, u32, u32) WasiP2Error!void, http3FieldsSet, mapGuestFault),
-        .http3_fields_delete => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32) WasiP2Error!void, http3FieldsDelete, mapGuestFault),
-        .http3_fields_get_and_delete => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32) WasiP2Error!void, http3FieldsGetAndDelete, mapGuestFault),
-        .http3_fields_append => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32, u32, u32) WasiP2Error!void, http3FieldsAppend, mapGuestFault),
-        .http3_fields_copy_all => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3FieldsCopyAll, mapGuestFault),
-        .http3_fields_clone => try defineMapped(lk, module, name, ctx, fn (*Caller, u32) WasiP2Error!u32, http3FieldsClone, mapGuestFault),
-        .http3_request_new => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32, u32, u32, u32) WasiP2Error!void, http3RequestNew, mapGuestFault),
-        .http3_request_get_method => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3RequestGetMethod, mapGuestFault),
-        .http3_request_set_method => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32) WasiP2Error!u32, http3RequestSetMethod, mapGuestFault),
-        .http3_request_get_pwq => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3RequestGetPwq, mapGuestFault),
-        .http3_request_set_pwq => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32) WasiP2Error!u32, http3RequestSetPwq, mapGuestFault),
-        .http3_request_get_scheme => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3RequestGetScheme, mapGuestFault),
-        .http3_request_set_scheme => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32, u32) WasiP2Error!u32, http3RequestSetScheme, mapGuestFault),
-        .http3_request_get_authority => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3RequestGetAuthority, mapGuestFault),
-        .http3_request_set_authority => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32) WasiP2Error!u32, http3RequestSetAuthority, mapGuestFault),
-        .http3_request_get_options => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3RequestGetOptions, mapGuestFault),
-        .http3_request_get_headers => try defineMapped(lk, module, name, ctx, fn (*Caller, u32) WasiP2Error!u32, http3RequestGetHeaders, mapGuestFault),
-        .http3_response_new => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32, u32, u32) WasiP2Error!void, http3ResponseNew, mapGuestFault),
-        .http3_response_get_status => try defineMapped(lk, module, name, ctx, fn (*Caller, u32) WasiP2Error!u32, http3ResponseGetStatus, mapGuestFault),
-        .http3_response_set_status => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!u32, http3ResponseSetStatus, mapGuestFault),
-        .http3_response_get_headers => try defineMapped(lk, module, name, ctx, fn (*Caller, u32) WasiP2Error!u32, http3ResponseGetHeaders, mapGuestFault),
-        .http3_reqopts_new => try defineMapped(lk, module, name, ctx, fn (*Caller) WasiP2Error!u32, http3ReqoptsNew, mapGuestFault),
-        .http3_reqopts_connect_get => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3ReqoptsConnectGet, mapGuestFault),
-        .http3_reqopts_connect_set => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, i64, u32) WasiP2Error!void, http3ReqoptsConnectSet, mapGuestFault),
-        .http3_reqopts_first_byte_get => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3ReqoptsFirstByteGet, mapGuestFault),
-        .http3_reqopts_first_byte_set => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, i64, u32) WasiP2Error!void, http3ReqoptsFirstByteSet, mapGuestFault),
-        .http3_reqopts_between_bytes_get => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32) WasiP2Error!void, http3ReqoptsBetweenBytesGet, mapGuestFault),
-        .http3_reqopts_between_bytes_set => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, i64, u32) WasiP2Error!void, http3ReqoptsBetweenBytesSet, mapGuestFault),
-        .http3_reqopts_clone => try defineMapped(lk, module, name, ctx, fn (*Caller, u32) WasiP2Error!u32, http3ReqoptsClone, mapGuestFault),
-        .http3_request_consume_body => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32) WasiP2Error!void, http3RequestConsumeBody, mapGuestFault),
-        .http3_response_consume_body => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, u32) WasiP2Error!void, http3ResponseConsumeBody, mapGuestFault),
-        // client.send arrives ASYNC-lowered; a sync lower is unreached.
-        .http3_client_send => return error.UnsupportedWasiImport,
+        // wasi:http@0.3.0 (component_wasi_p3_http.zig); client.send arrives
+        // ASYNC-lowered, so a sync lower of it is unreached.
+        .http3_fields_new, .http3_fields_from_list, .http3_fields_get, .http3_fields_has, .http3_fields_set, .http3_fields_delete, .http3_fields_get_and_delete, .http3_fields_append, .http3_fields_copy_all, .http3_fields_clone, .http3_request_new, .http3_request_get_method, .http3_request_set_method, .http3_request_get_pwq, .http3_request_set_pwq, .http3_request_get_scheme, .http3_request_set_scheme, .http3_request_get_authority, .http3_request_set_authority, .http3_request_get_options, .http3_request_get_headers, .http3_response_new, .http3_response_get_status, .http3_response_set_status, .http3_response_get_headers, .http3_reqopts_new, .http3_reqopts_connect_get, .http3_reqopts_connect_set, .http3_reqopts_first_byte_get, .http3_reqopts_first_byte_set, .http3_reqopts_between_bytes_get, .http3_reqopts_between_bytes_set, .http3_reqopts_clone, .http3_request_consume_body, .http3_response_consume_body, .http3_client_send => try http3_host.defineHttp3Op(lk, module, name, op, ctx),
         // wasi:filesystem@0.3.0 plain funcs (sync-lowered by wit-bindgen).
         .fs3_read_via_stream => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, i64, u32) WasiP2Error!void, fs3ReadViaStream, mapGuestFault),
         .fs3_write_via_stream => try defineMapped(lk, module, name, ctx, fn (*Caller, u32, u32, i64) WasiP2Error!u32, fs3WriteViaStream, mapGuestFault),
@@ -2481,7 +1650,227 @@ pub fn registerP3Arms(lk: *Linker, module: []const u8, name: []const u8, op: ada
         .fs3_stat, .fs3_stat_at, .fs3_get_type, .fs3_get_flags, .fs3_set_times, .fs3_set_times_at, .fs3_set_size, .fs3_advise, .fs3_sync, .fs3_sync_data, .fs3_open_at, .fs3_create_directory_at, .fs3_remove_directory_at, .fs3_unlink_file_at, .fs3_readlink_at, .fs3_rename_at, .fs3_symlink_at, .fs3_link_at, .fs3_is_same_object, .fs3_metadata_hash, .fs3_metadata_hash_at => return error.UnsupportedWasiImport,
         // Every non-P3 op belongs to the facade classifier; listing the
         // tags (not `else`) keeps this switch compile-time exhaustive too.
-        .cli_get_stdout, .cli_get_stderr, .cli_get_stdin, .cli_stdout_write_via_stream, .cli_stderr_write_via_stream, .cli_stdin_read_via_stream, .out_stream_write, .out_stream_blocking_write_and_flush, .out_stream_blocking_flush, .out_stream_drop, .in_stream_read, .in_stream_blocking_read, .in_stream_drop, .cli_exit, .cli_exit_with_code, .clocks_wall_now, .clocks_monotonic_now, .clocks_system_now, .clocks_system_get_resolution, .clocks_monotonic_get_resolution, .clocks_wall_resolution, .clocks_wait_until, .clocks_wait_for, .random_get_bytes, .fs_descriptor_read, .fs_descriptor_write, .fs_descriptor_open_at, .fs_descriptor_sync, .fs_descriptor_stat, .fs_descriptor_get_type, .fs_descriptor_drop, .fs_get_directories, .poll_pollable_ready, .poll_pollable_block, .poll_poll, .in_stream_subscribe, .out_stream_subscribe, .clocks_subscribe_instant, .clocks_subscribe_duration, .cli_get_environment, .cli_get_arguments, .cli_initial_cwd, .cli_get_terminal_stdin, .cli_get_terminal_stdout, .cli_get_terminal_stderr, .out_stream_check_write, .random_get_u64, .random_insecure_get_bytes, .random_insecure_get_u64, .random_insecure_seed, .fs_descriptor_stat_at, .fs_descriptor_create_directory_at, .fs_descriptor_link_at, .fs_descriptor_readlink_at, .fs_descriptor_remove_directory_at, .fs_descriptor_rename_at, .fs_descriptor_symlink_at, .fs_descriptor_sync_data, .fs_descriptor_unlink_file_at, .fs_descriptor_read_directory, .fs_dir_entry_stream_read, .fs_dir_entry_stream_drop, .io_resource_drop, .fs_read_via_stream, .fs_write_via_stream, .fs_append_via_stream, .fs_stub_get_flags, .fs_filesystem_error_code, .fs_descriptor_metadata_hash, .fs_descriptor_metadata_hash_at, .sock_instance_network, .sock_create_tcp, .sock_tcp_start_bind, .sock_tcp_finish_bind, .sock_tcp_start_connect, .sock_tcp_finish_connect, .sock_tcp_subscribe, .sock_tcp_shutdown, .sock_tcp_is_listening, .sock_tcp_drop, .sock_tcp_start_listen, .sock_tcp_finish_listen, .sock_tcp_accept, .sock_tcp_local_address, .sock_tcp_remote_address, .sock_tcp_set_backlog, .sock_stub_unit2, .sock_stub_unit3i, .sock_stub_unit3l, .sock_stub_unit15, .sock_stub_val1, .sock_stub_val4, .sock_stub_val8, .sock_stub_val15_4, .sock_stub_resolve, .sock_stub_recv, .sock_stub_send, .sock_stub_subscribe => return false,
+        .cli_get_stdout, .cli_get_stderr, .cli_get_stdin, .cli_stdout_write_via_stream, .cli_stderr_write_via_stream, .cli_stdin_read_via_stream, .out_stream_write, .out_stream_blocking_write_and_flush, .out_stream_blocking_flush, .out_stream_drop, .in_stream_read, .in_stream_blocking_read, .in_stream_drop, .cli_exit, .cli_exit_with_code, .clocks_wall_now, .clocks_monotonic_now, .clocks_system_now, .clocks_system_get_resolution, .clocks_monotonic_get_resolution, .clocks_wall_resolution, .clocks_wait_until, .clocks_wait_for, .random_get_bytes, .fs_descriptor_read, .fs_descriptor_write, .fs_descriptor_open_at, .fs_descriptor_sync, .fs_descriptor_stat, .fs_descriptor_get_type, .fs_descriptor_drop, .fs_get_directories, .poll_pollable_ready, .poll_pollable_block, .poll_poll, .in_stream_subscribe, .out_stream_subscribe, .clocks_subscribe_instant, .clocks_subscribe_duration, .cli_get_environment, .cli_get_arguments, .cli_initial_cwd, .cli_get_terminal_stdin, .cli_get_terminal_stdout, .cli_get_terminal_stderr, .out_stream_check_write, .random_get_u64, .random_insecure_get_bytes, .random_insecure_get_u64, .random_insecure_seed, .fs_descriptor_stat_at, .fs_descriptor_create_directory_at, .fs_descriptor_link_at, .fs_descriptor_readlink_at, .fs_descriptor_remove_directory_at, .fs_descriptor_rename_at, .fs_descriptor_symlink_at, .fs_descriptor_sync_data, .fs_descriptor_unlink_file_at, .fs_descriptor_read_directory, .fs_dir_entry_stream_read, .fs_dir_entry_stream_drop, .io_resource_drop, .fs_read_via_stream, .fs_write_via_stream, .fs_append_via_stream, .fs_stub_get_flags, .fs_filesystem_error_code, .fs_descriptor_metadata_hash, .fs_descriptor_metadata_hash_at, .sock_instance_network, .sock_create_tcp, .sock_tcp_start_bind, .sock_tcp_finish_bind, .sock_tcp_start_connect, .sock_tcp_finish_connect, .sock_tcp_subscribe, .sock_tcp_shutdown, .sock_tcp_is_listening, .sock_tcp_drop, .sock_tcp_start_listen, .sock_tcp_finish_listen, .sock_tcp_accept, .sock_tcp_local_address, .sock_tcp_remote_address, .sock_tcp_set_backlog, .sock_stub_unit2, .sock_stub_unit3i, .sock_stub_unit3l, .sock_stub_unit15, .sock_stub_val1, .sock_stub_val4, .sock_stub_val8, .sock_stub_val15_4, .sock_stub_resolve, .sock_stub_recv, .sock_stub_send, .sock_stub_subscribe, .http2_fields_from_list, .http2_fields_set, .http2_fields_delete, .http2_fields_append, .http2_outgoing_request_new, .http2_outgoing_request_body, .http2_reqopts_connect_set, .http2_reqopts_first_byte_set, .http2_reqopts_between_bytes_set, .http2_outgoing_body_write, .http2_outgoing_body_finish, .http2_handle, .http2_future_subscribe, .http2_future_response_get, .http2_incoming_response_consume, .http2_incoming_body_stream, .http2_incoming_body_finish, .http2_future_trailers_get, .http2_http_error_code => return false,
     }
     return true;
+}
+
+test "0.3 append-via-stream: two append sinks on one file each write at the end the other left" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "abc" });
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = io;
+    const dirfd = try host.addPreopen(tmp.dir.handle, "/w");
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+
+    // A module exporting one page of memory and a bump cabi_realloc stands in
+    // for the guest's.
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x06\x07\x01\x7f\x01\x41\x80\x08\x0b\x07\x19\x02\x06memory\x02\x00\x0ccabi_realloc\x00\x00\x0a\x0d\x01\x0b\x00\x23\x00\x23\x00\x20\x03j\x24\x00\x0b");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    ctx.realloc_instance = &inst;
+    const bytes = (try ctx.memory()).slice();
+
+    @memcpy(bytes[0..7], "log.txt");
+    try testing.expectEqual(wasi_p1.Errno.success, wasi_fd.pathOpen(&host, bytes, dirfd, 0, 0, 7, 0, wasi_p1.RIGHTS_FD_WRITE | wasi_p1.RIGHTS_FD_SEEK | wasi_p1.RIGHTS_FD_FILESTAT_GET, 0, 0, 8));
+    const desc = try ctx.resources.new(WasiP2Ctx.DESCRIPTOR_RT, std.mem.readInt(u32, bytes[8..12], .little));
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    // Both sinks register while the file holds "abc".
+    var guest_ends: [2]u32 = undefined;
+    for (&guest_ends) |*w| {
+        const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
+        _ = try fs3AppendViaStream(&caller, desc, pair.readable);
+        w.* = pair.writable;
+    }
+
+    var abc: ctx_mod.AsyncBuiltinCtx = .{ .ctx = &ctx, .type_index = 0 };
+    var copy_caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &abc };
+    @memcpy(bytes[16..18], "XY");
+    _ = try ctx_mod.p2StreamFutureCopy(&copy_caller, guest_ends[0], 16, 1);
+    _ = try ctx_mod.p2StreamFutureCopy(&copy_caller, guest_ends[1], 17, 1);
+    const got = try tmp.dir.readFileAlloc(io, "log.txt", testing.allocator, .limited(16));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("abcXY", got);
+}
+
+test "0.3 append-via-stream: a write parked before the sink registers lands at the file's end" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try tmp.dir.writeFile(io, .{ .sub_path = "log.txt", .data = "abc" });
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = io;
+    const dirfd = try host.addPreopen(tmp.dir.handle, "/w");
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x06\x07\x01\x7f\x01\x41\x80\x08\x0b\x07\x19\x02\x06memory\x02\x00\x0ccabi_realloc\x00\x00\x0a\x0d\x01\x0b\x00\x23\x00\x23\x00\x20\x03j\x24\x00\x0b");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    ctx.realloc_instance = &inst;
+    const bytes = (try ctx.memory()).slice();
+
+    @memcpy(bytes[0..7], "log.txt");
+    try testing.expectEqual(wasi_p1.Errno.success, wasi_fd.pathOpen(&host, bytes, dirfd, 0, 0, 7, 0, wasi_p1.RIGHTS_FD_WRITE | wasi_p1.RIGHTS_FD_SEEK | wasi_p1.RIGHTS_FD_FILESTAT_GET, 0, 0, 8));
+    const desc = try ctx.resources.new(WasiP2Ctx.DESCRIPTOR_RT, std.mem.readInt(u32, bytes[8..12], .little));
+    const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
+
+    var abc: ctx_mod.AsyncBuiltinCtx = .{ .ctx = &ctx, .type_index = 0 };
+    var copy_caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &abc };
+    bytes[16] = 'X';
+    try testing.expectEqual((async_mod.ReturnCode{ .blocked = {} }).encode(), try ctx_mod.p2StreamFutureCopy(&copy_caller, pair.writable, 16, 1));
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    _ = try fs3AppendViaStream(&caller, desc, pair.readable);
+    const got = try tmp.dir.readFileAlloc(io, "log.txt", testing.allocator, .limited(16));
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("abcX", got);
+}
+
+test "0.3 open-at: a path whose symlink leads above the preopen is refused" {
+    // The 0.3 entries the guest reaches: symlink-at plants `up -> .` (inside
+    // the preopen, so allowed), and open-at of `up/../outside.txt` is
+    // err(not-permitted), since `..` from the root `up` names leaves the
+    // preopen. Skipped where the host denies unprivileged symlink creation
+    // (Windows without Developer Mode).
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try tmp.dir.createDir(io, "pre", std.Io.File.Permissions.default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.txt", .data = "OUTSIDE" });
+    var pre = try tmp.dir.openDir(io, "pre", .{ .iterate = true });
+    defer pre.close(io);
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = io;
+    const dirfd = try host.addPreopen(pre.handle, "/");
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x06\x07\x01\x7f\x01\x41\x80\x08\x0b\x07\x19\x02\x06memory\x02\x00\x0ccabi_realloc\x00\x00\x0a\x0d\x01\x0b\x00\x23\x00\x23\x00\x20\x03j\x24\x00\x0b");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    ctx.realloc_instance = &inst;
+    const bytes = (try ctx.memory()).slice();
+    const desc = try ctx.resources.new(WasiP2Ctx.DESCRIPTOR_RT, dirfd);
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+
+    // Strings at 0x100 / 0x110 / 0x120; args records at 0x200; results at 0x300.
+    @memcpy(bytes[0x100..][0..1], ".");
+    @memcpy(bytes[0x110..][0..2], "up");
+    @memcpy(bytes[0x120..][0..17], "up/../outside.txt");
+    // symlink-at: self@0, old-path@4(8), new-path@12(8).
+    std.mem.writeInt(u32, bytes[0x200..][0..4], desc, .little);
+    std.mem.writeInt(u32, bytes[0x204..][0..4], 0x100, .little);
+    std.mem.writeInt(u32, bytes[0x208..][0..4], 1, .little);
+    std.mem.writeInt(u32, bytes[0x20c..][0..4], 0x110, .little);
+    std.mem.writeInt(u32, bytes[0x210..][0..4], 2, .little);
+    _ = try fs3SymlinkAt(&caller, 0x200, 0x300);
+    if (@import("builtin").os.tag == .windows and bytes[0x300] != 0 and bytes[0x304] == errnoToFs3ErrorCode(.acces))
+        return @import("../test_support/skip.zig").phaseEnd(.win64);
+    try testing.expectEqual(@as(u8, 0), bytes[0x300]);
+
+    // open-at: self@0, path-flags@4, path@8(8), open-flags@16, flags@17.
+    @memset(bytes[0x200..0x220], 0);
+    std.mem.writeInt(u32, bytes[0x200..][0..4], desc, .little);
+    std.mem.writeInt(u32, bytes[0x208..][0..4], 0x120, .little);
+    std.mem.writeInt(u32, bytes[0x20c..][0..4], 17, .little);
+    bytes[0x211] = 1; // read
+    _ = try fs3OpenAt(&caller, 0x200, 0x300);
+    try testing.expectEqual(@as(u8, 1), bytes[0x300]);
+    try testing.expectEqual(errnoToFs3ErrorCode(.notcapable), bytes[0x304]);
+}
+
+test "without the network grant, each 0.3 op that reaches the network answers access-denied" {
+    const testing = std.testing;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = threaded.io();
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    const mem = try ctx.memory();
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+
+    try sock3TcpCreate(&caller, 0, 32);
+    try sock3UdpCreate(&caller, 0, 48);
+    // The sockets the other ops need are created under a grant, then it is revoked.
+    host.allow_network = true;
+    try sock3TcpCreate(&caller, 0, 0);
+    const tcp = try mem.read(u32, 4);
+    try sock3UdpCreate(&caller, 0, 0);
+    const udp = try mem.read(u32, 4);
+    host.allow_network = false;
+    // 127.0.0.1:9 flat (p0 = port, p1..p4 = octets); one 16-byte result slot per op.
+    try sock3TcpBind(&caller, tcp, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 64);
+    try sock3TcpListen(&caller, tcp, 80);
+    try sock3UdpBind(&caller, udp, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 96);
+    try sock3UdpConnect(&caller, udp, 0, 9, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 112);
+    // Spilled connect args: self@0, ip-socket-address variant@4 (port@8, octets@10).
+    try mem.write(@as(u32, 512), tcp);
+    try mem.write(@as(u32, 520), @as(u16, 9));
+    for ([_]u8{ 127, 0, 0, 1 }, 0..) |b, i| try mem.write(@as(u32, @intCast(522 + i)), b);
+    _ = try sock3TcpConnect(&caller, 512, 128);
+    // Spilled send args: self@0, data ptr@4, len@8, no remote@12.
+    try mem.write(@as(u32, 576), udp);
+    _ = try sock3UdpSend(&caller, 576, 144);
+    @memcpy(mem.slice()[640..649], "localhost");
+    _ = try sock3ResolveAddresses(&caller, 640, 9, 160);
+    var r: u32 = 32;
+    while (r <= 160) : (r += 16) {
+        try testing.expectEqual(@as(u8, 1), try mem.read(u8, r));
+        try testing.expectEqual(@as(u8, 0), try mem.read(u8, r + 4)); // access-denied
+    }
+    // A request sent without the grant stays denied when the grant arrives
+    // before its exchange runs.
+    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = 0 });
+    _ = try http3ClientSend(&caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep), 192);
+    host.allow_network = true;
+    _ = try pollPendingClientSends(&ctx);
+    try testing.expectEqual(@as(u8, 1), try mem.read(u8, 192));
+    try testing.expectEqual(@as(u8, 15), try mem.read(u8, 200)); // HTTP-request-denied
+
+    try sock3TcpBind(&caller, tcp, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 64);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 64));
 }

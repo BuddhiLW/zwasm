@@ -97,6 +97,11 @@ pub const EmitCtx = struct {
     next_vreg: *u32,
     /// Control-stack frames (block / loop / if / else).
     labels: *std.ArrayList(Label),
+    /// At an `else` / `end`: whether the arm it closes is dead
+    /// (`zir.armDeadAt`), which liveness reads the same way. The emit loop
+    /// sets it before each instruction; its `dead_code` local cannot serve,
+    /// since the loop clears it before `else` / `end` run.
+    arm_dead: bool = false,
     /// Memory-bounds-trap fixups awaiting trap-stub emission at
     /// function-final `end`.
     bounds_fixups: *std.ArrayList(u32),
@@ -142,6 +147,9 @@ pub const EmitCtx = struct {
     /// the trap stub after `zwasm_throw` returns `.uncaught` → code 12 =
     /// uncaught_exception) fixups, demuxed out of `bounds_fixups`.
     uncaught_exc_fixups: *std.ArrayList(u32),
+    /// #364 — GC allocation helper returned 0 (B.EQ on the W0 zero-check →
+    /// code 20 = out_of_memory) fixups, one per array.new* / struct.new* emit.
+    oom_fixups: *std.ArrayList(u32),
     /// ADR-0164 A3 / D-292 — memory load/store/bulk-memory out-of-bounds
     /// (B.HI → code 6) fixups, demuxed out of `bounds_fixups` so oob_memory
     /// reaches a dedicated trap stub. Other `bounds_fixups` kinds (oob_table /

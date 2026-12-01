@@ -21,15 +21,14 @@ const wasi_clocks = @import("../wasi/clocks.zig");
 const wasi_p1 = @import("../wasi/preview1.zig");
 const p2sock = @import("../wasi/p2_sockets.zig");
 const p3http = @import("../wasi/p3_http.zig");
+const p2http = @import("component_wasi_p2_http.zig");
 const resource_table = @import("../feature/component/resource_table.zig");
 const async_mod = @import("../feature/component/async.zig");
 const Caller = @import("../zwasm/caller.zig").Caller;
 
 const Allocator = std.mem.Allocator;
-const Engine = @import("../zwasm/engine.zig").Engine;
-const Module = @import("../zwasm/module.zig").Module;
 const Instance = @import("../zwasm/instance.zig").Instance;
-const Linker = @import("../zwasm/linker.zig").Linker;
+const Trap = @import("../runtime/trap.zig").Trap;
 const Value = @import("../zwasm.zig").Value;
 const rt_value = @import("../runtime/value.zig");
 
@@ -53,6 +52,12 @@ const rt_value = @import("../runtime/value.zig");
 /// buffer the delivered bytes are copied into when the source becomes ready.
 pub const PendingRead = struct { ptr: u32, cap: u32, elem_size: u32 = 1 };
 pub const PendingWrite = struct { ptr: u32, count: u32, elem_size: u32 = 1 };
+/// The byte span of `count` stream elements of `elem_size` bytes, the length a
+/// copy hands to `Memory.sliceAt`. A span past u32 cannot lie in a 32-bit
+/// memory, so it is the trap `sliceAt` gives a span past the end.
+pub fn streamSpan(count: u32, elem_size: u32) Memory.Error!u32 {
+    return std.math.cast(u32, @as(u64, count) * elem_size) orelse error.OutOfBoundsLoad;
+}
 /// A socket read (accept / tcp-rx) that returned BLOCKED: the tcp socket rep
 /// plus the parked destination span, executed at readiness by
 /// `pollBlockedSockets` (the socket analogue of `PendingRead`).
@@ -76,9 +81,18 @@ pub const PendingClientSend = struct {
     req_rep: u32,
     retptr: u32,
     subtask: u32,
+    /// The network grant when `client.send` was called; the exchange runs later.
+    granted: bool,
     body: std.ArrayList(u8) = .empty,
     body_shared: ?u32 = null,
+    /// What the guest wrote to the request's trailers future, once taken:
+    /// `some` = a fields rep the host now owns, `err` = the error-code ordinal.
+    trailers: RequestTrailers = .none,
 };
+pub const RequestTrailers = union(enum) { none, some: u32, err: u8 };
+/// A consumed guest-made request's or response's `sent` future, resolved with
+/// the value the guest writes to the `res` future it passed to `consume-body`.
+pub const SentLink = struct { res: u32, sent_readable: u32, sent_writable: u32 };
 
 pub const WasiP2Ctx = struct {
     host: *wasi_host.Host,
@@ -107,8 +121,9 @@ pub const WasiP2Ctx = struct {
     /// adapter's `cabi_import_realloc`, which places each result in the
     /// buffer the preview1 caller supplied (e.g. `random_get`'s `buf`); the
     /// main module's `cabi_realloc` would put it somewhere else, and the
-    /// adapter asserts on that. Set while the component is built, from the
-    /// first lower that carries a realloc option.
+    /// adapter asserts on that. Set once every core instance is built; a
+    /// component whose lowers name two different reallocs is refused
+    /// (`UnsupportedLowerRealloc`).
     lower_realloc_instance: ?*Instance = null,
     lower_realloc_name: []const u8 = "",
     /// Instance whose linear memory the lowered funcs read/write — the
@@ -125,6 +140,8 @@ pub const WasiP2Ctx = struct {
     /// Live 0.2 file via-streams; a FILE_INPUT_STREAM_RT /
     /// FILE_OUTPUT_STREAM_RT handle's rep indexes this list.
     file_streams: std.ArrayList(FileStream) = .empty,
+    /// Live clock pollables; a CLOCK_POLLABLE_RT handle's rep indexes this list.
+    clock_deadlines: std.ArrayList(ClockDeadline) = .empty,
     /// Live tcp sockets (ADR-0180); a TCP_SOCKET_RT / SOCK_*_STREAM_RT /
     /// SOCK_POLLABLE_RT handle's rep (low bits) indexes this list.
     tcp_sockets: std.ArrayList(p2sock.TcpSocket) = .empty,
@@ -194,17 +211,26 @@ pub const WasiP2Ctx = struct {
     /// (receive → stream<u8>), `host_tcp_tx` (send's drained data stream).
     /// Values = the tcp socket list index (rep).
     udp_sockets: std.ArrayList(p2sock.UdpSocket) = .empty,
-    /// WASI-0.3 `wasi:http/types` `fields` resources (ADR-0205 phase D);
+    /// `wasi:http/types` `fields` resources (ADR-0205 phase D; both generations);
     /// a HTTP_FIELDS_RT handle's rep indexes this list. Dropped entries are
-    /// deinit'ed in place (slot stays; reps are never reused).
+    /// deinit'ed in place. A slot is reused only once `sweepHttpTables` found
+    /// nothing reaching it; the `addHttp*` helpers are the only way in.
     http_fields: std.ArrayList(p3http.HttpFields) = .empty,
     http_requests: std.ArrayList(p3http.HttpRequest) = .empty,
     http_responses: std.ArrayList(p3http.HttpResponse) = .empty,
     http_reqopts: std.ArrayList(p3http.HttpRequestOptions) = .empty,
+    http_free: HttpFreeSlots = .{},
+    /// The 0.2-only halves of the client exchange (bodies, futures).
+    http2: p2http.State = .{},
     /// Host-resolved trailers futures (keyed by READABLE handle): a guest
-    /// read completes immediately with `ok(none)` — the shape a
-    /// harness-built request's `consume-body` hands out (ADR-0205 D-3).
-    host_trailer_ok_futures: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// read completes immediately with `ok(none)`, or `ok(some)` of the
+    /// fields rep a response received (ADR-0205 D-3). The rep is the map's
+    /// until the read mints a handle for it.
+    host_trailer_ok_futures: std.AutoHashMapUnmanaged(u32, ?u32) = .empty,
+    /// Resolved `sent` futures no read has taken yet (keyed by READABLE
+    /// handle): null = ok, else the wasi:http error-code ordinal. A guest
+    /// read completes immediately (`writeHttpUnitResult`).
+    host_sent_futures: std.AutoHashMapUnmanaged(u32, ?u8) = .empty,
     /// Harness-supplied request-body bytes (keyed by the stream's SHARED
     /// id): a guest read drains from the buffer, then observes DROPPED.
     host_body_bytes: std.AutoHashMapUnmanaged(u32, HostBodyBytes) = .empty,
@@ -215,6 +241,7 @@ pub const WasiP2Ctx = struct {
     /// Parked `client.send` calls awaiting their request body (ADR-0205
     /// D-5); resolved by `pollPendingClientSends`.
     pending_client_sends: std.ArrayList(*PendingClientSend) = .empty,
+    sent_links: std.ArrayList(SentLink) = .empty,
     host_accept_streams: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     host_tcp_rx: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     host_tcp_tx: std.AutoHashMapUnmanaged(u32, TcpTxRole) = .empty,
@@ -264,7 +291,7 @@ pub const WasiP2Ctx = struct {
     /// wasi:sockets (ADR-0180): a tcp-socket. Rep indexes `tcp_sockets`
     /// (NOT a P1 fd); its drop closes the OS socket via TcpSocket.deinit.
     pub const TCP_SOCKET_RT: u32 = 6;
-    /// The `wasi:sockets/network` singleton (ambient network; rep unused).
+    /// The `wasi:sockets/network` singleton (rep unused; the grant is `Host.allow_network`).
     pub const NETWORK_RT: u32 = 7;
     /// Socket-backed input/output-streams minted by finish-connect. Rep
     /// indexes `tcp_sockets`; dropping a stream does NOT close the socket
@@ -277,7 +304,7 @@ pub const WasiP2Ctx = struct {
     pub const SOCK_POLLABLE_RT: u32 = 10;
     /// WASI-0.3 `udp-socket` (rep = index into `udp_sockets`).
     pub const UDP_SOCKET3_RT: u32 = 11;
-    /// WASI-0.3 `wasi:http/types` `fields` (rep = index into `http_fields`;
+    /// `wasi:http/types` `fields` (rep = index into `http_fields`;
     /// drop frees the entry's pair storage — no OS handle).
     pub const HTTP_FIELDS_RT: u32 = 12;
     /// A BORROWED view onto a fields rep (minted by `request.get-headers` /
@@ -306,18 +333,39 @@ pub const WasiP2Ctx = struct {
     /// `fd_close` it.
     pub const FILE_INPUT_STREAM_RT: u32 = 20;
     pub const FILE_OUTPUT_STREAM_RT: u32 = 21;
+    /// The pollable `monotonic-clock.subscribe-instant` / `subscribe-duration`
+    /// mint. Rep indexes `clock_deadlines`.
+    pub const CLOCK_POLLABLE_RT: u32 = 22;
+    /// The `wasi:http@0.2` client resources (`component_wasi_p2_http.zig`).
+    /// Each rep indexes the matching `http2` table; the outgoing-request,
+    /// incoming-response, request-options and fields reuse the 0.3 ids.
+    pub const HTTP2_OUTGOING_BODY_RT: u32 = 23;
+    pub const HTTP2_FUTURE_RESPONSE_RT: u32 = 24;
+    pub const HTTP2_INCOMING_BODY_RT: u32 = 25;
+    pub const HTTP2_FUTURE_TRAILERS_RT: u32 = 26;
+    /// The memory-backed streams of a 0.2 request body (rep = its
+    /// outgoing-body) and response body (rep = its incoming-body).
+    pub const HTTP_BODY_OUT_RT: u32 = 27;
+    pub const HTTP_BODY_IN_RT: u32 = 28;
 
     /// Iteration state of one live directory-entry-stream: the directory's
     /// P1 fd + the P1 readdir cookie to resume after.
     pub const DirStream = struct { fd: wasi_p1.Fd, cookie: u64 };
 
     /// One live 0.2 file via-stream: the descriptor's P1 fd + the position
-    /// the next pread / pwrite uses.
-    pub const FileStream = struct { fd: wasi_p1.Fd, pos: u64 };
+    /// the next pread / pwrite uses. An `append` stream ignores `pos` and
+    /// writes at the file's end as of each write. A `dropped` entry is free
+    /// for the next mint.
+    pub const FileStream = struct { fd: wasi_p1.Fd, pos: u64, append: bool = false, dropped: bool = false };
+
+    /// One clock pollable: ready once the monotonic clock reaches
+    /// `deadline_ns`. A `dropped` entry is free for the next mint.
+    pub const ClockDeadline = struct { deadline_ns: u64, dropped: bool = false };
 
     /// A WASI-0.3 file via-stream peer: the P1 fd + the tracked byte position
-    /// the next pread/pwrite uses (advanced per completed copy).
-    pub const FileStreamRole = struct { fd: wasi_p1.Fd, pos: u64, result_future: u32 = 0 };
+    /// the next pread/pwrite uses (advanced per completed copy). An `append`
+    /// sink's copies write at the file's end as of each copy instead.
+    pub const FileStreamRole = struct { fd: wasi_p1.Fd, pos: u64, result_future: u32 = 0, append: bool = false };
 
     /// The substrate→P3 reverse-dep inversion (ADR-0207): the shared engine /
     /// drop / poll paths reach the 0.3 trampoline layer ONLY through these
@@ -329,6 +377,7 @@ pub const WasiP2Ctx = struct {
         udp_receive_complete: *const fn (*WasiP2Ctx, u32, u32) WasiP2Error!void,
         fail_file_stream: *const fn (*WasiP2Ctx, *async_mod.StreamFutureEnd, *FileStreamRole, wasi_p1.Errno) WasiP2Error!u32,
         resolve_send_future: *const fn (*WasiP2Ctx, u32, ?u8) WasiP2Error!void,
+        resolve_http_sent: *const fn (*WasiP2Ctx, u32, *u32, ?u8) WasiP2Error!void,
         sock_err_code: *const fn (anyerror) u8,
         dir_stream_read: *const fn (*WasiP2Ctx, u32, *async_mod.StreamFutureEnd, u32, u32) WasiP2Error!u32,
     };
@@ -370,7 +419,10 @@ pub const WasiP2Ctx = struct {
         self.http_requests.deinit(self.alloc);
         self.http_responses.deinit(self.alloc);
         self.http_reqopts.deinit(self.alloc);
+        self.http_free.deinit(self.alloc);
+        self.http2.deinit(self.alloc);
         self.host_trailer_ok_futures.deinit(self.alloc);
+        self.host_sent_futures.deinit(self.alloc);
         var body_it = self.host_body_bytes.iterator();
         while (body_it.next()) |e| self.alloc.free(e.value_ptr.data);
         self.host_body_bytes.deinit(self.alloc);
@@ -380,6 +432,7 @@ pub const WasiP2Ctx = struct {
             self.alloc.destroy(pcs);
         }
         self.pending_client_sends.deinit(self.alloc);
+        self.sent_links.deinit(self.alloc);
         self.host_accept_streams.deinit(self.alloc);
         self.host_tcp_rx.deinit(self.alloc);
         self.host_tcp_tx.deinit(self.alloc);
@@ -387,6 +440,7 @@ pub const WasiP2Ctx = struct {
         self.blocked_udp_receives.deinit(self.alloc);
         self.dir_streams.deinit(self.alloc);
         self.file_streams.deinit(self.alloc);
+        self.clock_deadlines.deinit(self.alloc);
         self.resources.deinit();
         self.guest_resources.deinit();
         for (self.rb_ctxs.items) |p| self.alloc.destroy(p);
@@ -419,13 +473,35 @@ pub const WasiP2Ctx = struct {
             .{ self.realloc_instance orelse return WasiP2Error.NoRealloc, self.realloc_name };
         var args = [_]Value{ .{ .i32 = 0 }, .{ .i32 = 0 }, .{ .i32 = @bitCast(alignment) }, .{ .i32 = @bitCast(size) } };
         var res = [_]Value{.{ .i32 = 0 }};
-        inst.invoke(name, &args, &res) catch return WasiP2Error.ReallocFailed;
+        inst.invoke(name, &args, &res) catch |e| return guestCallbackError(e, WasiP2Error.ReallocFailed);
         const ptr: u32 = @bitCast(res[0].i32);
         if (ptr == 0 and size != 0) return WasiP2Error.ReallocFailed;
         return ptr;
     }
 
+    /// `reallocGuest` for a list of `count` elements of `elem_size` bytes.
+    /// A byte size past u32 has nowhere to be written in a 32-bit memory, so
+    /// it is the store's trap (`OutOfBoundsStore`), not an allocator call.
+    pub fn reallocGuestArray(self: *WasiP2Ctx, count: usize, elem_size: u32, alignment: u32) WasiP2Error!u32 {
+        const size = std.math.mul(u64, count, elem_size) catch return error.OutOfBoundsStore;
+        if (size > std.math.maxInt(u32)) return error.OutOfBoundsStore;
+        return self.reallocGuest(@intCast(size), alignment);
+    }
+
     /// The guest linear memory the lowered funcs operate on (`mem_instance`).
+    pub fn addHttpFields(self: *WasiP2Ctx, v: p3http.HttpFields) Allocator.Error!u32 {
+        return addSlot(p3http.HttpFields, self.alloc, &self.http_fields, &self.http_free.fields, v);
+    }
+    pub fn addHttpRequest(self: *WasiP2Ctx, v: p3http.HttpRequest) Allocator.Error!u32 {
+        return addSlot(p3http.HttpRequest, self.alloc, &self.http_requests, &self.http_free.requests, v);
+    }
+    pub fn addHttpResponse(self: *WasiP2Ctx, v: p3http.HttpResponse) Allocator.Error!u32 {
+        return addSlot(p3http.HttpResponse, self.alloc, &self.http_responses, &self.http_free.responses, v);
+    }
+    pub fn addHttpReqopts(self: *WasiP2Ctx, v: p3http.HttpRequestOptions) Allocator.Error!u32 {
+        return addSlot(p3http.HttpRequestOptions, self.alloc, &self.http_reqopts, &self.http_free.reqopts, v);
+    }
+
     pub fn memory(self: *WasiP2Ctx) WasiP2Error!Memory {
         const inst = self.mem_instance orelse return WasiP2Error.NoMemory;
         const rt = inst.handle.runtime orelse return WasiP2Error.NoMemory;
@@ -494,7 +570,7 @@ pub const WasiP2Ctx = struct {
                 end.setPendingEvent(.{ .code = .stream_read, .index = h, .payload = (async_mod.ReturnCode{ .completed = @intCast(filled) }).encode() });
             } else if (self.host_tcp_rx.get(end.shared) != null) {
                 const sock = self.tcpSocketRep(pr.rep) orelse continue;
-                const buf = try mem.sliceAt(pr.ptr, pr.cap * pr.elem_size);
+                const buf = try mem.sliceAt(pr.ptr, try streamSpan(pr.cap, pr.elem_size));
                 const n = sock.recv(io, buf) catch 0;
                 if (n == 0) {
                     // Ready-then-zero = peer FIN → the stream closes.
@@ -539,7 +615,7 @@ pub const WasiP2Ctx = struct {
             const end = self.streams.get(h) catch continue;
             try self.p3().udp_receive_complete(self, pr.rep, pr.retptr);
             end.subtask_state = .returned;
-            end.setPendingEvent(.{ .code = .subtask, .index = h, .payload = @intFromEnum(async_mod.SubtaskState.returned) });
+            end.setPendingEvent(.{ .code = .subtask, .index = h, .payload = @backingInt(async_mod.SubtaskState.returned) });
             _ = self.blocked_udp_receives.remove(h);
             progressed = true;
         }
@@ -563,7 +639,7 @@ pub const WasiP2Ctx = struct {
             if (self.host_sources.get(end.shared) == null) continue;
             const mem = try self.memory();
             // D-335: cap is in ELEMENTS; slice cap*elem_size bytes, COMPLETE in elements.
-            const buf = try mem.sliceAt(pr.ptr, pr.cap * pr.elem_size);
+            const buf = try mem.sliceAt(pr.ptr, try streamSpan(pr.cap, pr.elem_size));
             const n: u32 = @intCast(try readStdinP2(self.host, buf));
             end.state = .done;
             end.setPendingEvent(.{ .code = .stream_read, .index = m, .payload = (async_mod.ReturnCode{ .completed = @intCast(n / pr.elem_size) }).encode() });
@@ -584,7 +660,18 @@ pub fn ctxMemory(caller: *Caller) WasiP2Error!Memory {
 }
 
 pub const WasiP2Error = error{ NoMemory, WriteFailed, ReadFailed, NoRealloc, ReallocFailed, ProcExit, OutOfMemory, NoHostIo, Unreachable, UnsupportedAsyncBuiltin } ||
-    resource_table.Error || Memory.Error || async_mod.Error;
+    resource_table.Error || Memory.Error || async_mod.Error || Trap;
+
+/// The error a guest callback the host invoked (`cabi_realloc`, a resource
+/// destructor) unwinds with (#550). A trap the guest raised, or its exit, keeps
+/// its name; a binding name means the export the host looked up is missing or
+/// mis-typed, a host-side failure, so it becomes `fallback`.
+fn guestCallbackError(e: Instance.InvokeError, fallback: WasiP2Error) WasiP2Error {
+    return switch (e) {
+        error.ExportNotFound, error.NotAFunc, error.ArgArityMismatch, error.ResultArityMismatch, error.UnsupportedEngineSignature => fallback,
+        else => |trap| trap,
+    };
+}
 
 pub const Memory = @import("../zwasm/memory.zig").Memory;
 
@@ -597,6 +684,326 @@ pub fn ctxTcpSocket(ctx: *WasiP2Ctx, rep: u32) WasiP2Error!*p2sock.TcpSocket {
 
 pub fn ctxIo(ctx: *WasiP2Ctx) WasiP2Error!std.Io {
     return ctx.host.io orelse WasiP2Error.NoHostIo;
+}
+
+/// The network grant, checked by socket creation and by every sockets / HTTP
+/// op that reaches the host's network. `instance-network` stays ungated: its
+/// WIT result has no error arm.
+pub fn ctxRequireNetwork(ctx: *WasiP2Ctx) error{AccessDenied}!void {
+    if (!ctx.host.allow_network) return error.AccessDenied;
+}
+
+/// The `wasi:http` tables both generations index (a fields handle is the
+/// owned HTTP_FIELDS_RT or a borrowed HTTP_FIELDS_VIEW_RT).
+pub fn ctxHttpFields(ctx: *WasiP2Ctx, rep: u32) WasiP2Error!*p3http.HttpFields {
+    if (rep >= ctx.http_fields.items.len) return WasiP2Error.InvalidHandle;
+    return &ctx.http_fields.items[rep];
+}
+
+pub fn ctxHttpFieldsSelf(ctx: *WasiP2Ctx, self: u32) WasiP2Error!*p3http.HttpFields {
+    const rep = ctx.resources.rep(WasiP2Ctx.HTTP_FIELDS_RT, self) catch
+        try ctx.resources.rep(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, self);
+    return ctxHttpFields(ctx, rep);
+}
+
+/// Free slots of the four http tables, which index by rep.
+pub const HttpFreeSlots = struct {
+    fields: std.ArrayList(u32) = .empty,
+    requests: std.ArrayList(u32) = .empty,
+    responses: std.ArrayList(u32) = .empty,
+    reqopts: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *HttpFreeSlots, alloc: Allocator) void {
+        self.fields.deinit(alloc);
+        self.requests.deinit(alloc);
+        self.responses.deinit(alloc);
+        self.reqopts.deinit(alloc);
+    }
+};
+
+/// The rep a freed 0.2 side entry names.
+pub const no_rep: u32 = std.math.maxInt(u32);
+
+/// Take a slot `sweepHttpTables` freed, or grow `list`.
+pub fn addSlot(comptime T: type, alloc: Allocator, list: *std.ArrayList(T), free: *std.ArrayList(u32), v: T) Allocator.Error!u32 {
+    if (free.pop()) |i| {
+        list.items[i] = v;
+        return i;
+    }
+    const i: u32 = @intCast(list.items.len);
+    try list.append(alloc, v);
+    return i;
+}
+
+/// Free every slot of the http tables, the 0.2 side tables included, that no
+/// live handle, pending `client.send`, or live entry reaches, for the add
+/// helpers to reuse. A 0.2 body lives as long as its request or response does
+/// (`send` and `consume` find it by that rep). A freed side entry names
+/// `no_rep`, so a lookup by rep cannot hit it. Run only while no guest code
+/// runs (`serviceHandle` calls it between requests).
+pub fn sweepHttpTables(ctx: *WasiP2Ctx) Allocator.Error!void {
+    const a = ctx.alloc;
+    const st = &ctx.http2;
+    var fields = try liveSet(a, ctx.http_fields.items.len, ctx.http_free.fields.items);
+    defer fields.deinit(a);
+    var requests = try liveSet(a, ctx.http_requests.items.len, ctx.http_free.requests.items);
+    defer requests.deinit(a);
+    var responses = try liveSet(a, ctx.http_responses.items.len, ctx.http_free.responses.items);
+    defer responses.deinit(a);
+    var reqopts = try liveSet(a, ctx.http_reqopts.items.len, ctx.http_free.reqopts.items);
+    defer reqopts.deinit(a);
+    var out_bodies = try liveSet(a, st.out_bodies.items.len, st.free.out_bodies.items);
+    defer out_bodies.deinit(a);
+    var futures = try liveSet(a, st.futures.items.len, st.free.futures.items);
+    defer futures.deinit(a);
+    var in_bodies = try liveSet(a, st.in_bodies.items.len, st.free.in_bodies.items);
+    defer in_bodies.deinit(a);
+    var trailers = try liveSet(a, st.trailers.items.len, st.free.trailers.items);
+    defer trailers.deinit(a);
+
+    for (ctx.resources.slots.items) |slot| {
+        const h = slot orelse continue;
+        switch (h.rt) {
+            WasiP2Ctx.HTTP_FIELDS_RT, WasiP2Ctx.HTTP_FIELDS_VIEW_RT => mark(&fields, h.rep),
+            WasiP2Ctx.HTTP_REQUEST_RT => mark(&requests, h.rep),
+            WasiP2Ctx.HTTP_RESPONSE_RT => mark(&responses, h.rep),
+            WasiP2Ctx.HTTP_REQOPTS_RT, WasiP2Ctx.HTTP_REQOPTS_VIEW_RT => mark(&reqopts, h.rep),
+            WasiP2Ctx.HTTP2_OUTGOING_BODY_RT, WasiP2Ctx.HTTP_BODY_OUT_RT => if (h.rep < st.out_bodies.items.len) {
+                mark(&out_bodies, h.rep);
+                mark(&requests, st.out_bodies.items[h.rep].req_rep);
+            },
+            WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT => if (h.rep < st.futures.items.len) {
+                mark(&futures, h.rep);
+                mark(&requests, st.futures.items[h.rep].req_rep);
+            },
+            WasiP2Ctx.HTTP2_INCOMING_BODY_RT, WasiP2Ctx.HTTP_BODY_IN_RT => if (h.rep < st.in_bodies.items.len) {
+                mark(&in_bodies, h.rep);
+                mark(&responses, st.in_bodies.items[h.rep].resp_rep);
+            },
+            WasiP2Ctx.HTTP2_FUTURE_TRAILERS_RT => mark(&trailers, h.rep),
+            else => {},
+        }
+    }
+    for (ctx.pending_client_sends.items) |pcs| {
+        mark(&requests, pcs.req_rep);
+        switch (pcs.trailers) {
+            .some => |rep| mark(&fields, rep),
+            .none, .err => {},
+        }
+    }
+    // A freed slot is reset below, so these read no stale rep.
+    for (ctx.http_requests.items, 0..) |r, i| if (requests.isSet(i)) {
+        mark(&fields, r.headers_rep);
+        if (r.options_rep) |o| mark(&reqopts, o);
+    };
+    for (ctx.http_responses.items, 0..) |r, i| if (responses.isSet(i)) {
+        mark(&fields, r.headers_rep);
+        if (r.trailers_rep) |t| mark(&fields, t);
+    };
+    var trailer_it = ctx.host_trailer_ok_futures.valueIterator();
+    while (trailer_it.next()) |v| if (v.*) |t| mark(&fields, t);
+    for (st.out_bodies.items, 0..) |b, i| if (b.req_rep < requests.bit_length and requests.isSet(b.req_rep)) out_bodies.set(i);
+    for (st.in_bodies.items, 0..) |b, i| if (b.resp_rep < responses.bit_length and responses.isSet(b.resp_rep)) in_bodies.set(i);
+
+    for (ctx.http_fields.items, 0..) |*f, i| if (!fields.isSet(i)) {
+        f.deinit(a);
+        try ctx.http_free.fields.append(a, @intCast(i));
+    };
+    for (ctx.http_requests.items, 0..) |*r, i| if (!requests.isSet(i)) {
+        r.deinit(a);
+        r.* = .{ .headers_rep = no_rep };
+        try ctx.http_free.requests.append(a, @intCast(i));
+    };
+    for (ctx.http_responses.items, 0..) |*r, i| if (!responses.isSet(i)) {
+        r.* = .{ .headers_rep = no_rep };
+        try ctx.http_free.responses.append(a, @intCast(i));
+    };
+    for (ctx.http_reqopts.items, 0..) |*o, i| if (!reqopts.isSet(i)) {
+        o.* = .{};
+        try ctx.http_free.reqopts.append(a, @intCast(i));
+    };
+    for (st.out_bodies.items, 0..) |*b, i| if (!out_bodies.isSet(i)) {
+        b.bytes.deinit(a);
+        b.* = .{ .req_rep = no_rep };
+        try st.free.out_bodies.append(a, @intCast(i));
+    };
+    for (st.futures.items, 0..) |*f, i| if (!futures.isSet(i)) {
+        f.* = .{ .req_rep = no_rep };
+        try st.free.futures.append(a, @intCast(i));
+    };
+    for (st.in_bodies.items, 0..) |*b, i| if (!in_bodies.isSet(i)) {
+        a.free(b.bytes);
+        b.* = .{ .resp_rep = no_rep, .bytes = &.{} };
+        try st.free.in_bodies.append(a, @intCast(i));
+    };
+    for (st.trailers.items, 0..) |*t, i| if (!trailers.isSet(i)) {
+        t.* = false;
+        try st.free.trailers.append(a, @intCast(i));
+    };
+}
+
+/// A slot already free counts as live, so it is not freed again.
+fn liveSet(a: Allocator, len: usize, free: []const u32) Allocator.Error!std.bit_set.Dynamic {
+    var set = try std.bit_set.Dynamic.initEmpty(a, len);
+    for (free) |i| set.set(i);
+    return set;
+}
+
+fn mark(set: *std.bit_set.Dynamic, rep: u32) void {
+    if (rep < set.bit_length) set.set(rep);
+}
+
+pub fn ctxMintHttpFields(ctx: *WasiP2Ctx, fields: p3http.HttpFields) WasiP2Error!u32 {
+    const idx = ctx.addHttpFields(fields) catch return WasiP2Error.OutOfMemory;
+    return ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_RT, idx);
+}
+
+pub fn ctxHttpRequest(ctx: *WasiP2Ctx, rep: u32) WasiP2Error!*p3http.HttpRequest {
+    if (rep >= ctx.http_requests.items.len) return WasiP2Error.InvalidHandle;
+    return &ctx.http_requests.items[rep];
+}
+
+/// A completed `httpExchange`. `headers_rep` indexes an immutable entry in
+/// `http_fields`; `body` and `trailers` (the raw trailer section, null when
+/// it has no field) are the caller's to own.
+pub const HttpExchange = struct { status: u16, headers_rep: u32, body: []u8, trailers: ?[]u8 };
+
+/// Whether `httpExchange` may send `req`. The client speaks `http` only, so
+/// a request whose scheme is unset or anything else is not sent.
+pub fn httpSendable(req: *const p3http.HttpRequest) bool {
+    return if (req.scheme) |sc| sc == .http else false;
+}
+
+/// Whether the head `receiveHead` refused as invalid named a content coding
+/// std does not know: std folds that parse error into `HttpHeadersInvalid`,
+/// so the head is parsed again. The client is fresh per exchange, so the
+/// connection's bytes up to the read position are that head (after a `100`,
+/// they parse as the `100`, and the answer is false).
+fn unknownContentCoding(hreq: *const std.http.Client.Request) bool {
+    const in = hreq.reader.in;
+    _ = std.http.Client.Response.Head.parse(in.buffer[0..in.seek]) catch |e| return e == error.HttpContentEncodingUnsupported;
+    return false;
+}
+
+/// The blocking HTTP exchange both `wasi:http` generations send through:
+/// `std.http.Client` over `http://` + the request's authority and path.
+/// The caller checks the network grant and `httpSendable` and maps each
+/// refusal to its own `error-code`; a request `httpSendable` refuses fails
+/// here too, before a connection opens. `error.HttpResponseContentCoding` is
+/// a response whose `content-encoding` std's parser does not know, and
+/// `error.HttpFailed` every other failure, which the guest sees as
+/// `internal-error`. `trailers` sends the body chunked with that trailer
+/// section.
+pub fn httpExchange(ctx: *WasiP2Ctx, req: *const p3http.HttpRequest, body: []u8, trailers: ?*const p3http.HttpFields) (WasiP2Error || error{ HttpFailed, HttpResponseContentCoding })!HttpExchange {
+    if (!httpSendable(req)) return error.HttpFailed;
+    const io = try ctxIo(ctx);
+    const authority = req.authority orelse return error.HttpFailed;
+    const path = req.path_with_query orelse "/";
+    const url = ctx.alloc.print("http://{s}{s}", .{ authority, path }) catch return WasiP2Error.OutOfMemory;
+    defer ctx.alloc.free(url);
+    const uri = std.Uri.parse(url) catch return error.HttpFailed;
+    const method: std.http.Method = switch (req.method) {
+        .get => .GET,
+        .head => .HEAD,
+        .post => .POST,
+        .put => .PUT,
+        .delete => .DELETE,
+        .connect => .CONNECT,
+        .options => .OPTIONS,
+        .trace => .TRACE,
+        .patch => .PATCH,
+        .other => return error.HttpFailed,
+    };
+    // content-length is computed by the std client from the body.
+    var extra: std.ArrayList(std.http.Header) = .empty;
+    defer extra.deinit(ctx.alloc);
+    if (req.headers_rep < ctx.http_fields.items.len) {
+        for (ctx.http_fields.items[req.headers_rep].entries.items) |p| {
+            if (std.ascii.eqlIgnoreCase(p.name, "content-length")) continue;
+            extra.append(ctx.alloc, .{ .name = p.name, .value = p.value }) catch return WasiP2Error.OutOfMemory;
+        }
+    }
+    var trailer_list: std.ArrayList(std.http.Header) = .empty;
+    defer trailer_list.deinit(ctx.alloc);
+    if (trailers) |t| for (t.entries.items) |p| {
+        trailer_list.append(ctx.alloc, .{ .name = p.name, .value = p.value }) catch return WasiP2Error.OutOfMemory;
+    };
+    // std writes a body only for POST / PUT / PATCH / QUERY (and asserts so);
+    // another method's body follows a bodiless head that states its framing.
+    const raw_body = !method.requestHasBody() and (body.len != 0 or trailers != null);
+    const len_str = ctx.alloc.print("{d}", .{body.len}) catch return WasiP2Error.OutOfMemory;
+    defer ctx.alloc.free(len_str);
+    if (raw_body) extra.append(ctx.alloc, if (trailers != null)
+        .{ .name = "transfer-encoding", .value = "chunked" }
+    else
+        .{ .name = "content-length", .value = len_str }) catch return WasiP2Error.OutOfMemory;
+    var client: std.http.Client = .{ .allocator = ctx.alloc, .io = io };
+    defer client.deinit();
+    var hreq = client.request(method, uri, .{
+        .headers = .{ .user_agent = .omit, .connection = .omit, .accept_encoding = .omit },
+        .extra_headers = extra.items,
+        .redirect_behavior = .unhandled,
+    }) catch return error.HttpFailed;
+    defer hreq.deinit();
+    if (method.requestHasBody()) {
+        if (trailers != null) {
+            hreq.transfer_encoding = .chunked;
+            // No buffer: each write drains as its own chunk, so nothing is
+            // left unflushed when `endChunked` writes the last chunk.
+            var bw = hreq.sendBodyUnflushed(&.{}) catch return error.HttpFailed;
+            bw.writer.writeAll(body) catch return error.HttpFailed;
+            bw.endChunked(.{ .trailers = trailer_list.items }) catch return error.HttpFailed;
+        } else hreq.sendBodyComplete(body) catch return error.HttpFailed;
+    } else if (raw_body) {
+        hreq.sendBodilessUnflushed() catch return error.HttpFailed;
+        const w = hreq.connection.?.writer();
+        if (trailers == null) {
+            w.writeAll(body) catch return error.HttpFailed;
+        } else {
+            if (body.len != 0) w.print("{x}\r\n{s}\r\n", .{ body.len, body }) catch return error.HttpFailed;
+            w.writeAll("0\r\n") catch return error.HttpFailed;
+            for (trailer_list.items) |t| w.print("{s}: {s}\r\n", .{ t.name, t.value }) catch return error.HttpFailed;
+            w.writeAll("\r\n") catch return error.HttpFailed;
+        }
+        hreq.connection.?.flush() catch return error.HttpFailed;
+    } else {
+        hreq.sendBodiless() catch return error.HttpFailed;
+    }
+    // The body reaches the guest undecoded, so no coding std knows is refused.
+    hreq.accept_encoding = @splat(true);
+    var hresp = hreq.receiveHead(&.{}) catch |e| {
+        // Past a head that failed, the body's framing is unset: `deinit`
+        // would drain to the peer's EOF, so the connection is closed instead.
+        if (hreq.connection) |c| c.closing = true;
+        return if (e == error.HttpHeadersInvalid and unknownContentCoding(&hreq)) error.HttpResponseContentCoding else error.HttpFailed;
+    };
+
+    const fields_idx = ctx.addHttpFields(.{}) catch return WasiP2Error.OutOfMemory;
+    var hit = hresp.head.iterateHeaders();
+    while (hit.next()) |hd| {
+        ctx.http_fields.items[fields_idx].appendChecked(ctx.alloc, hd.name, hd.value) catch continue;
+    }
+    ctx.http_fields.items[fields_idx].immutable = true;
+
+    var transfer_buf: [4096]u8 = undefined;
+    const rdr = hresp.reader(&transfer_buf);
+    var resp_body: std.ArrayList(u8) = .empty;
+    errdefer resp_body.deinit(ctx.alloc);
+    while (true) {
+        const chunk = rdr.peekGreedy(1) catch |e| switch (e) {
+            error.EndOfStream => break,
+            else => return error.HttpFailed,
+        };
+        resp_body.appendSlice(ctx.alloc, chunk) catch return WasiP2Error.OutOfMemory;
+        rdr.toss(chunk.len);
+    }
+    // A chunked body's trailer section, through its blank line; it points
+    // into the connection's buffer, so it is copied before `hreq` goes.
+    const raw_trailers = hreq.reader.trailers;
+    const resp_trailers = if (raw_trailers.len > 2) ctx.alloc.dupe(u8, raw_trailers) catch return WasiP2Error.OutOfMemory else null;
+    errdefer if (resp_trailers) |t| ctx.alloc.free(t);
+    const owned = resp_body.toOwnedSlice(ctx.alloc) catch return WasiP2Error.OutOfMemory;
+    return .{ .status = @backingInt(hresp.head.status), .headers_rep = fields_idx, .body = owned, .trailers = resp_trailers };
 }
 
 /// `wasi_fd.readStdin` with its errors in this layer's set.
@@ -744,6 +1151,39 @@ test "D-444 II: writeIpSocketAddressResult — CABI in-memory layout for both ad
     try std.testing.expectEqualSlices(u8, &b16, &back.ip6.bytes);
 }
 
+test "reallocGuestArray: the largest list byte size u32 holds reaches the allocator, one element more is the store's trap" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    // No guest allocator is bound, so a size that passes the check stops at it.
+    try testing.expectError(error.NoRealloc, ctx.reallocGuestArray(0x3FFF_FFFF, 4, 4));
+    try testing.expectError(error.OutOfBoundsStore, ctx.reallocGuestArray(0x4000_0000, 4, 4));
+    try testing.expectError(error.OutOfBoundsStore, ctx.reallocGuestArray(std.math.maxInt(usize), 18, 2));
+}
+
+test "a stream copy of more than 2^28-1 elements traps, and one at the limit packs its count" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
+    var abc: AsyncBuiltinCtx = .{ .ctx = &ctx, .type_index = 0 };
+    // A guest-to-guest rendezvous reads no memory.
+    var caller: Caller = .{ .rt = undefined, .host_data = &abc };
+    const max = async_mod.BUFFER_MAX_LENGTH;
+
+    try testing.expectError(error.BufferTooLong, p2StreamFutureCopy(&caller, pair.readable, 0, max + 1));
+    try testing.expectEqual(@as(u32, 0xffff_ffff), try p2StreamFutureCopy(&caller, pair.readable, 0, max));
+    try testing.expectError(error.BufferTooLong, p2StreamFutureCopy(&caller, pair.writable, 0, max + 1));
+    // The write meets the parked read; moving the elements is past this host.
+    try testing.expectError(error.UnsupportedAsyncBuiltin, p2StreamFutureCopy(&caller, pair.writable, 0, max));
+    const reader = try ctx.streams.get(pair.readable);
+    try testing.expectEqual((async_mod.ReturnCode{ .completed = max }).encode(), reader.pending_event.?.payload);
+}
+
 /// `tcp.local-address` (self, retptr) -> result<ip-socket-address, error-code>.
 pub const AsyncBuiltinCtx = struct { ctx: *WasiP2Ctx, type_index: u32, elem_size: u32 = 1 };
 
@@ -773,7 +1213,7 @@ pub fn p2GuestResourceDrop(caller: *Caller, handle: u32) WasiP2Error!void {
         for (rbc.ctx.guest_dtors.items) |gd| {
             if (gd.type_index != rbc.type_index) continue;
             var args = [_]Value{.{ .i32 = @bitCast(rep_val) }};
-            gd.inst.invoke(gd.name, &args, &.{}) catch return WasiP2Error.WriteFailed;
+            gd.inst.invoke(gd.name, &args, &.{}) catch |e| return guestCallbackError(e, WasiP2Error.WriteFailed);
             break;
         }
     }
@@ -884,8 +1324,8 @@ pub fn p2WaitableJoin(caller: *Caller, waitable: u32, set_handle: u32) WasiP2Err
 pub fn mapGuestFault(e: anyerror) anyerror {
     if (e == error.OutOfMemory) return e;
     const TableError = resource_table.Error || async_mod.Error;
-    inline for (@typeInfo(TableError).error_set.?) |f| {
-        if (e == @field(TableError, f.name)) return error.Unreachable;
+    inline for (@typeInfo(TableError).error_set.error_names.?) |f_name| {
+        if (e == @field(TableError, f_name)) return error.Unreachable;
     }
     return e;
 }
@@ -893,7 +1333,7 @@ pub fn mapGuestFault(e: anyerror) anyerror {
 /// Packed return of an async-lowered import call (`CanonicalABI.md`
 /// `canon_lower`, async case): `state | (subtask_handle << 4)`; an eager
 /// completion returns bare `RETURNED` with no handle minted.
-pub const SUBTASK_RETURNED: u32 = @intFromEnum(async_mod.SubtaskState.returned);
+pub const SUBTASK_RETURNED: u32 = @backingInt(async_mod.SubtaskState.returned);
 
 /// `wasi:clocks/monotonic-clock@0.3.0` `wait-until: async func(when: mark)`
 /// under an async `canon lower` (ADR-0205 phase A). Already-elapsed deadline →
@@ -923,7 +1363,7 @@ fn p2WaitDeadlineAsync(ctx: *WasiP2Ctx, deadline_ns: u64) WasiP2Error!u32 {
         .subtask_state = .started,
         .deadline_ns = deadline_ns,
     });
-    return @intFromEnum(async_mod.SubtaskState.started) | (h << 4);
+    return @backingInt(async_mod.SubtaskState.started) | (h << 4);
 }
 
 /// The SYNC-lowered form of the async wait funcs (the Canonical ABI lets a
@@ -965,7 +1405,7 @@ pub fn p2WaitableSetPoll(caller: *Caller, set_handle: u32, ptr: u32) WasiP2Error
     const mem = try ctxMemory(caller);
     try mem.write(ptr, ev.index);
     try mem.write(ptr + 4, ev.payload);
-    return @intFromEnum(ev.code);
+    return @backingInt(ev.code);
 }
 
 /// `canon waitable-set.drop` — remove the set from the table (tearing down its
@@ -1048,6 +1488,7 @@ pub fn p2FutureCopy(caller: *Caller, handle: u32, ptr: u32) WasiP2Error!u32 {
 }
 
 pub fn p2StreamFutureCopy(caller: *Caller, handle: u32, ptr: u32, count: u32) WasiP2Error!u32 {
+    if (count > async_mod.BUFFER_MAX_LENGTH) return error.BufferTooLong;
     const r = try p2StreamFutureCopyInner(caller, handle, ptr, count);
     if (dbg.on("async.host")) std.debug.print("[host] copy -> 0x{x}\n", .{r});
     return r;
@@ -1060,16 +1501,21 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
     // by write/read-via-stream. A host stream peer always succeeds → a guest
     // `future.read` COMPLETES with the `ok` discriminant (0, 1 byte) — no
     // rendezvous, no general typed marshalling.
-    // Harness-resolved trailers future (ADR-0205 D-3): completes with
-    // `ok(none)` — result disc @0 AND the option disc must both be
-    // written (a bare ok byte leaves the option disc as garbage). The
-    // payload offset is 8: `error-code` carries u64 cases (align 8).
-    if (abc.ctx.host_trailer_ok_futures.contains(handle)) {
+    // Host-resolved trailers future (ADR-0205 D-3): completes with
+    // `ok(none)` or `ok(some(own<fields>))` — result disc @0 AND the option
+    // disc must both be written (a bare ok byte leaves the option disc as
+    // garbage). The payload offset is 8: `error-code` carries u64 cases
+    // (align 8); the handle follows the option disc at its i32 alignment, @12.
+    if (abc.ctx.host_trailer_ok_futures.fetchRemove(handle)) |kv| {
         const mem = try abc.ctx.memory();
         const buf = try mem.sliceAt(ptr, 9);
         buf[0] = 0;
-        buf[8] = 0;
-        _ = abc.ctx.host_trailer_ok_futures.remove(handle);
+        buf[8] = @intFromBool(kv.value != null);
+        if (kv.value) |rep| try mem.write(ptr + 12, try abc.ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_RT, rep));
+        return (async_mod.ReturnCode{ .completed = 0 }).encode();
+    }
+    if (abc.ctx.host_sent_futures.fetchRemove(handle)) |kv| {
+        try writeHttpUnitResult(try abc.ctx.memory(), ptr, kv.value);
         return (async_mod.ReturnCode{ .completed = 0 }).encode();
     }
     if (abc.ctx.host_result_futures.get(handle)) |outcome| {
@@ -1099,13 +1545,15 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         // preads at u64::MAX and expects error-code::invalid).
         const pos_invalid = role.pos > std.math.maxInt(i64);
         if (end.side == .writable) {
-            const bytes = try mem.sliceAt(ptr, count * abc.elem_size);
-            const errno: wasi_p1.Errno = if (pos_invalid) .inval else wasi_fd.pwriteSlice(abc.ctx.host, role.fd, bytes, role.pos);
+            const bytes = try mem.sliceAt(ptr, try streamSpan(count, abc.elem_size));
+            const errno: wasi_p1.Errno = if (role.append)
+                wasi_fd.appendSlice(abc.ctx.host, role.fd, bytes)
+            else if (pos_invalid) .inval else wasi_fd.pwriteSlice(abc.ctx.host, role.fd, bytes, role.pos);
             if (errno != .success) return abc.ctx.p3().fail_file_stream(abc.ctx, end, role, errno);
             role.pos += bytes.len;
             return (async_mod.ReturnCode{ .completed = @intCast(count) }).encode();
         }
-        const buf = try mem.sliceAt(ptr, count * abc.elem_size);
+        const buf = try mem.sliceAt(ptr, try streamSpan(count, abc.elem_size));
         var n: usize = 0;
         const errno: wasi_p1.Errno = if (pos_invalid) .inval else wasi_fd.preadSlice(abc.ctx.host, role.fd, buf, role.pos, &n);
         if (errno != .success) return abc.ctx.p3().fail_file_stream(abc.ctx, end, role, errno);
@@ -1165,7 +1613,7 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
             return (async_mod.ReturnCode{ .blocked = {} }).encode();
         }
         _ = abc.ctx.blocked_socket_reads.remove(handle);
-        const buf = try mem.sliceAt(ptr, count * abc.elem_size);
+        const buf = try mem.sliceAt(ptr, try streamSpan(count, abc.elem_size));
         const n = sock.recv(io, buf) catch 0;
         if (n == 0) {
             // Ready-then-zero = peer FIN → close the stream.
@@ -1192,7 +1640,7 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
             end.state = .done;
             return (async_mod.ReturnCode{ .dropped = 0 }).encode();
         }
-        const n = @min(remaining, count * abc.elem_size);
+        const n = @min(remaining, try streamSpan(count, abc.elem_size));
         const buf = try mem.sliceAt(ptr, @intCast(n));
         @memcpy(buf, body.data[body.pos..][0..n]);
         body.pos += n;
@@ -1203,7 +1651,7 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
     if (abc.ctx.host_capture_sinks.get(end.shared)) |cap| {
         if (end.side != .writable) return WasiP2Error.InvalidHandle;
         const mem = try abc.ctx.memory();
-        const bytes = try mem.sliceAt(ptr, count * abc.elem_size);
+        const bytes = try mem.sliceAt(ptr, try streamSpan(count, abc.elem_size));
         cap.appendSlice(abc.ctx.alloc, bytes) catch return WasiP2Error.OutOfMemory;
         return (async_mod.ReturnCode{ .completed = @intCast(count) }).encode();
     }
@@ -1213,7 +1661,7 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         if (end.side != .writable) return WasiP2Error.InvalidHandle;
         const mem = try abc.ctx.memory();
         const io = try ctxIo(abc.ctx);
-        const bytes = try mem.sliceAt(ptr, count * abc.elem_size);
+        const bytes = try mem.sliceAt(ptr, try streamSpan(count, abc.elem_size));
         const sock = try ctxTcpSocket(abc.ctx, role.rep);
         var off: usize = 0;
         while (off < bytes.len) {
@@ -1241,7 +1689,7 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         if (abc.ctx.host_sinks.get(end.shared)) |fd| {
             const mem = try abc.ctx.memory();
             // D-335: `count` is in ELEMENTS; the byte span is count * elem_size.
-            const bytes = try mem.sliceAt(ptr, count * abc.elem_size);
+            const bytes = try mem.sliceAt(ptr, try streamSpan(count, abc.elem_size));
             if (wasi_fd.writeSlice(abc.ctx.host, fd, bytes) != .success) return WasiP2Error.WriteFailed;
             return (async_mod.ReturnCode{ .completed = @intCast(count) }).encode();
         }
@@ -1262,7 +1710,7 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
             const mem = try abc.ctx.memory();
             // D-335: `count` is in ELEMENTS; slice count*elem_size bytes, and
             // COMPLETE in elements (n bytes read / elem_size).
-            const buf = try mem.sliceAt(ptr, count * abc.elem_size);
+            const buf = try mem.sliceAt(ptr, try streamSpan(count, abc.elem_size));
             const n: u32 = @intCast(try readStdinP2(abc.ctx.host, buf));
             return (async_mod.ReturnCode{ .completed = @intCast(n / abc.elem_size) }).encode();
         }
@@ -1277,8 +1725,9 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         .blocked => blk: {
             // Remember a parked WRITE's source span: a host file role
             // registered after the fact (write-via-stream under
-            // futures::join!) completes it at registration.
-            if (end.kind == .stream and end.side == .writable)
+            // futures::join!) completes it at registration, and the host
+            // reads a future's value from it (`http3TakeFutureWrite`).
+            if (end.side == .writable)
                 try abc.ctx.pending_writes.put(abc.ctx.alloc, handle, .{ .ptr = ptr, .count = count, .elem_size = abc.elem_size });
             // Remember a parked future READ's destination: a late host
             // resolution (tcp.send outcome at tx-drop / drain-error)
@@ -1292,6 +1741,17 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         // the host does not implement: a host limitation, not a guest fault.
         .completed => |n| if (n == 0) (async_mod.ReturnCode{ .completed = 0 }).encode() else error.UnsupportedAsyncBuiltin,
     };
+}
+
+/// A wasi:http `result<_, error-code>` at `ptr` (null = ok, else err with
+/// that ordinal and no payload). `error-code` has u64 cases, so the variant
+/// sits @8 and its case payload @16 — `internal-error`'s option disc there.
+pub fn writeHttpUnitResult(mem: Memory, ptr: u32, outcome: ?u8) WasiP2Error!void {
+    const code = outcome orelse return mem.write(ptr, @as(u8, 0));
+    const buf = try mem.sliceAt(ptr, 17);
+    buf[0] = 1;
+    buf[8] = code;
+    buf[16] = 0;
 }
 
 /// `canon stream.cancel-{read,write}` / `future.cancel-{read,write}` (ADR-0189
@@ -1309,6 +1769,19 @@ pub fn p2StreamFutureCancel(caller: *Caller, handle: u32) WasiP2Error!u32 {
         .subtask => unreachable, // SharedTable never stores .subtask (subtask ends stay unlinked)
     };
     return (async_mod.ReturnCode{ .cancelled = @intCast(n) }).encode();
+}
+
+/// The http host roles a stream or future end carries, scrubbed by both drop
+/// paths (the guest's, here, and the host's `drop_transferred_end`): the
+/// handle's at once, the shared's with its last end, whose body bytes are
+/// freed with it.
+pub fn scrubHttpRoles(ctx: *WasiP2Ctx, handle: u32, shared: u32) void {
+    // Unread trailers: nothing else reaches their fields.
+    if (ctx.host_trailer_ok_futures.fetchRemove(handle)) |kv| if (kv.value) |rep| ctx.http_fields.items[rep].deinit(ctx.alloc);
+    _ = ctx.host_sent_futures.remove(handle);
+    if (shared != 0 and (ctx.shared.refcountOf(shared) orelse 0) == 1) {
+        if (ctx.host_body_bytes.fetchRemove(shared)) |kv| ctx.alloc.free(kv.value.data);
+    }
 }
 
 /// `canon stream.drop-{readable,writable}` / `future.drop-{readable,writable}`
@@ -1358,6 +1831,7 @@ pub fn p2StreamFutureDrop(caller: *Caller, handle: u32) WasiP2Error!void {
         _ = ctx.host_result_futures.remove(handle);
         _ = ctx.pending_reads.remove(handle);
         _ = ctx.pending_writes.remove(handle);
+        scrubHttpRoles(ctx, handle, end.shared);
         if (end.shared != 0 and (ctx.shared.refcountOf(end.shared) orelse 0) == 1) {
             _ = ctx.host_sinks.remove(end.shared);
             _ = ctx.host_sources.remove(end.shared);
@@ -1375,4 +1849,40 @@ pub fn p2StreamFutureDrop(caller: *Caller, handle: u32) WasiP2Error!void {
     // (FutureDropBeforeWrite, a guest fault by `mapGuestFault`) + marks the rendezvous
     // DROPPED for the surviving peer (same helper the graph path uses).
     try async_mod.dropEndGuarded(&ctx.streams, &ctx.shared, handle);
+}
+
+test "sweepHttpTables: a slot a live view reaches outlives its request and is freed once the view goes; a spent 0.2 body goes with its request (#688)" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+
+    // Request A, whose handle is gone; the guest keeps a view of its headers,
+    // and a spent 0.2 body still names it.
+    var a_headers: p3http.HttpFields = .{};
+    try a_headers.appendPair(ctx.alloc, "x", "1");
+    const a_fields = try ctx.addHttpFields(a_headers);
+    const a_req = try ctx.addHttpRequest(.{ .headers_rep = a_fields, .path_with_query = try ctx.alloc.dupe(u8, "/a") });
+    const view = try ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, a_fields);
+    try ctx.http2.out_bodies.append(ctx.alloc, .{ .req_rep = a_req });
+
+    try sweepHttpTables(&ctx);
+    try testing.expectEqualSlices(u32, &.{a_req}, ctx.http_free.requests.items);
+    try testing.expectEqual(@as(usize, 0), ctx.http_free.fields.items.len);
+    try testing.expectEqual(@as(usize, 1), ctx.http_fields.items[a_fields].entries.items.len);
+    // The spent 0.2 body went with its request, and its slot is taken next.
+    try testing.expectEqual(no_rep, ctx.http2.out_bodies.items[0].req_rep);
+    const st = &ctx.http2;
+    try testing.expectEqual(@as(u32, 0), try addSlot(p2http.State.OutgoingBody, ctx.alloc, &st.out_bodies, &st.free.out_bodies, .{ .req_rep = no_rep }));
+    try testing.expectEqual(@as(usize, 1), st.out_bodies.items.len);
+
+    // Request B reuses A's request slot, then the view goes.
+    try testing.expectEqual(a_req, try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}) }));
+    _ = try ctx.resources.drop(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, view);
+
+    try sweepHttpTables(&ctx);
+    try testing.expectEqual(@as(usize, 0), ctx.http_fields.items[a_fields].entries.items.len);
+    try testing.expectEqual(ctx.http_fields.items.len, ctx.http_free.fields.items.len);
+    try testing.expectEqual(ctx.http_requests.items.len, ctx.http_free.requests.items.len);
 }

@@ -264,6 +264,7 @@ pub const wasi = struct {
     pub const host = @import("wasi/host.zig");
     pub const fd = @import("wasi/fd.zig");
     pub const path = @import("wasi/path.zig");
+    pub const beneath = @import("wasi/beneath.zig");
     pub const clocks = @import("wasi/clocks.zig");
     pub const proc = @import("wasi/proc.zig");
     pub const jit_dispatch = @import("wasi/jit_dispatch.zig");
@@ -292,6 +293,8 @@ pub const cli = struct {
     pub const limits = @import("cli/limits.zig");
     pub const dispatch = @import("cli/dispatch.zig");
     pub const diag_print = @import("cli/diag_print.zig");
+    /// Absent below `-Dwasi=p3`: it drives the P3 service handler.
+    pub const serve = if (@import("build_options").enable_wasi_p3) @import("cli/serve.zig") else struct {};
 };
 
 // ============================================================
@@ -322,6 +325,7 @@ test {
     _ = @import("cli/compile.zig");
     _ = @import("engine/codegen/shared/reg_class.zig");
     _ = @import("engine/codegen/shared/regalloc.zig");
+    _ = @import("engine/codegen/shared/parallel_move.zig");
     _ = @import("engine/codegen/arm64/inst.zig");
     _ = @import("engine/codegen/arm64/inst_neon.zig");
     _ = @import("engine/codegen/arm64/inst_neon_arith.zig");
@@ -333,6 +337,8 @@ test {
     _ = @import("engine/codegen/arm64/abi.zig");
     _ = @import("engine/codegen/arm64/emit.zig");
     _ = @import("engine/codegen/arm64/emit_test.zig");
+    _ = @import("engine/codegen/arm64/op_control_merge_mov.zig");
+    _ = @import("engine/codegen/arm64/op_control.zig");
     _ = @import("engine/codegen/x86_64/reg_class.zig");
     _ = @import("engine/codegen/x86_64/inst.zig");
     _ = @import("engine/codegen/x86_64/inst_sse.zig");
@@ -354,6 +360,7 @@ test {
     _ = @import("engine/codegen/x86_64/op_simd_float_test.zig");
     _ = @import("engine/codegen/x86_64/emit.zig");
     _ = @import("engine/codegen/x86_64/emit_test.zig");
+    _ = @import("engine/codegen/x86_64/op_control.zig");
     _ = @import("platform/jit_mem.zig");
     _ = @import("platform/guarded_mem.zig");
     _ = @import("platform/trap_registry.zig");
@@ -394,6 +401,7 @@ test {
     _ = @import("validate/validator.zig");
     _ = @import("validate/validator_tests.zig");
     _ = @import("validate/validator_helpers_tests.zig");
+    _ = @import("validate/validator_reftype_operand_tests.zig");
     _ = @import("ir/lower.zig");
     _ = @import("ir/lower_tests.zig");
     _ = @import("parse/ctx.zig");
@@ -423,11 +431,14 @@ test {
     _ = @import("ir/feature_level_check.zig");
     _ = @import("test_support/skip.zig");
     _ = @import("interp/mvp_tests.zig");
+    _ = @import("interp/frame_depth_tests.zig");
+    _ = @import("engine/if_merge_enumeration_test.zig");
     _ = @import("wasi/preview1.zig");
     _ = @import("wasi/host.zig");
     _ = @import("wasi/proc.zig");
     _ = @import("wasi/fd.zig");
     _ = @import("wasi/path.zig");
+    _ = @import("wasi/beneath.zig");
     _ = @import("wasi/clocks.zig");
     _ = @import("wasi/jit_dispatch.zig");
     _ = @import("wasi/adapter.zig");
@@ -436,6 +447,7 @@ test {
     _ = @import("cli/run_prepared.zig");
     _ = @import("cli/cache.zig");
     _ = @import("cli/invoke_args.zig");
+    _ = @import("cli/component_entry.zig");
     _ = @import("feature/component/decode.zig");
     _ = @import("feature/component/types.zig");
     _ = @import("feature/component/types_tests.zig");
@@ -450,15 +462,19 @@ test {
     _ = @import("api/component.zig");
     _ = @import("api/component_wasi_ctx.zig");
     _ = @import("api/component_wasi_p3_host.zig");
+    _ = @import("api/component_wasi_p3_http.zig");
     _ = @import("api/component_wasi_p2.zig");
+    _ = @import("api/component_wasi_p2_http.zig");
     _ = @import("api/component_tests.zig");
     _ = @import("api/component_async_tests.zig");
     _ = @import("api/component_preview1_adapted_tests.zig");
-    _ = @import("interp/frame_depth_tests.zig");
-    // ADR-0193 P3: the P3 driver + its 28 async tests compile only at
-    // `wasi_level >= .p3`. The default `.p2` `zig build test` skips them;
-    // the `test-wasi-p3` step (forced `-Dwasi=p3`) covers them.
-    if (@import("build_options").enable_wasi_p3) _ = @import("api/component_wasi_p3.zig");
+    // ADR-0193 P3: the P3 driver + its async tests compile only at
+    // `wasi_level >= .p3` (the default); `test-wasi-p2` covers the build
+    // without them.
+    if (@import("build_options").enable_wasi_p3) {
+        _ = @import("api/component_wasi_p3.zig");
+        _ = @import("cli/serve.zig");
+    }
     _ = @import("api/component_typed.zig");
 }
 
@@ -981,7 +997,7 @@ test "zwasm facade T1.13: Linker.defineWasi smoke instantiation" {
 
 test "zwasm facade T1.4-types: Instance.invoke return type carries all 12 Trap variants" {
     const InvokeError = Instance.InvokeError;
-    const info = @typeInfo(InvokeError).error_set orelse @compileError("expected concrete error_set");
+    const info = @typeInfo(InvokeError).error_set.error_names orelse @compileError("expected concrete error_set");
     // Walk every runtime.Trap variant and confirm it is present in InvokeError.
     const required = [_][]const u8{
         "Unreachable",              "DivByZero",
@@ -993,8 +1009,8 @@ test "zwasm facade T1.4-types: Instance.invoke return type carries all 12 Trap v
     };
     inline for (required) |name| {
         var found = false;
-        for (info) |e| {
-            if (std.mem.eql(u8, e.name, name)) {
+        for (info) |e_name| {
+            if (std.mem.eql(u8, e_name, name)) {
                 found = true;
                 break;
             }

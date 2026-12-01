@@ -58,7 +58,7 @@ test "compile: empty function (no instrs, empty liveness) emits prologue+epilogu
 
 test "compile: #495 — the stack probe compares SP - frame_bytes, in the frame allocation's two imm12 steps" {
     // 600 i64 locals = 4800 bytes = 1 << 12 + 704: both SUB steps are needed.
-    const locals = [_]zir.ValType{.i64} ** 600;
+    const locals: [600]zir.ValType = @splat(.i64);
     const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
     var f = ZirFunc.init(0, sig, &locals);
     defer f.deinit(testing.allocator);
@@ -85,7 +85,7 @@ test "compile: #495 — the stack probe compares SP - frame_bytes, in the frame 
 test "compile: #495 — a frame under 4 KiB probes with one SUB, and no frame with ADD X17, SP, #0" {
     const sig: zir.FuncType = .{ .params = &.{}, .results = &.{} };
     inline for (.{ 0, 3 }) |n| {
-        const locals = [_]zir.ValType{.i64} ** n;
+        const locals: [n]zir.ValType = @splat(.i64);
         var f = ZirFunc.init(0, sig, &locals);
         defer f.deinit(testing.allocator);
         try f.instrs.append(testing.allocator, .{ .op = .end });
@@ -347,11 +347,9 @@ test "compile: f32.const emits emitConstU32 + FMOV S, W" {
 }
 
 // AAPCS64 stack-arg lowering on the callee side.
-// Prologue accepts > 7 params by loading the overflow args from
-// `[X29, #(16 + 8*K)]` (K = 0-based NSAA index) into the local
-// slot at `[SP, #(p_idx*8)]`. Caller-side stack-arg marshal
-// remains capped at the marshalCallArgs `arg_vregs[8]` limit
-// (chunk d-8 will lift that with FP-relative spill addressing).
+// Prologue accepts > 7 params by loading each stack arg from
+// `[X29, #(16 + off)]` (`off` per `abi.ArgCursor`) into the local
+// slot at `[SP, #(p_idx*8)]`.
 
 test "compile: function with 8 i32 params lowers param[7] from caller stack" {
     // 8 i32 params: X1..X7 hold params 0..6 (7 regs), param 7

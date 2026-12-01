@@ -58,8 +58,8 @@ const build_options = @import("build_options");
 // dispatch_collector's comptime `enabledByBuild`), so it needs an explicit
 // `if (comptime wasm_v3_plus)` to DCE in `-Dwasm=v1_0` — else the x86_64 v1_0
 // binary retains dead wasm_3_0 codegen (caught by check_build_dce on x86).
-const wasm_v3_plus = @intFromEnum(build_options.wasm_level) >=
-    @intFromEnum(@TypeOf(build_options.wasm_level).v3_0);
+const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
+    @backingInt(@TypeOf(build_options.wasm_level).v3_0);
 const jit_abi = @import("../shared/jit_abi.zig");
 const exception_table = @import("../shared/exception_table.zig");
 const types = @import("types.zig");
@@ -92,13 +92,9 @@ const rbpLoadR32 = rbp_disp.rbpLoadR32;
 const rbpStoreR64 = rbp_disp.rbpStoreR64;
 const rbpLoadR64 = rbp_disp.rbpLoadR64;
 const rbpStoreXmmF32 = rbp_disp.rbpStoreXmmF32;
-const rbpLoadXmmF32 = rbp_disp.rbpLoadXmmF32;
 const rbpStoreXmmF64 = rbp_disp.rbpStoreXmmF64;
-const rbpLoadXmmF64 = rbp_disp.rbpLoadXmmF64;
 const rbpStoreXmmV128 = rbp_disp.rbpStoreXmmV128;
-const rbpLoadXmmV128 = rbp_disp.rbpLoadXmmV128;
 const rspSub = rbp_disp.rspSub;
-const rspAdd = rbp_disp.rspAdd;
 
 const Allocator = std.mem.Allocator;
 const ZirFunc = zir.ZirFunc;
@@ -114,8 +110,6 @@ pub const deinit = types.deinit;
 
 // Internal types from `label.zig` (D-030 chunk-a). Aliased so the
 // dispatch loop body keeps reading like the pre-split code.
-const LabelKind = label_mod.LabelKind;
-const Fixup = label_mod.Fixup;
 const Label = label_mod.Label;
 
 // Setup-phase helpers extracted to `emit_setup.zig` per ADR-0081
@@ -126,7 +120,6 @@ const setup = @import("emit_setup.zig");
 const stack_limit = @import("../../../platform/stack_limit.zig");
 const computeOutgoingMaxBytes = setup.computeOutgoingMaxBytes;
 const computeLocalLayout = setup.computeLocalLayout;
-const LocalLayout = setup.LocalLayout;
 
 // `win64V128ScratchBase` helper lives in `op_call.zig` (used by
 // the caller-side marshal).
@@ -501,7 +494,7 @@ pub fn compile(
             break :param_marshal;
         }
         var int_arg_idx: usize = if (return_is_memory_class) 2 else 1;
-        var fp_arg_idx: usize = if (abi.current_cc == .win64) 1 else 0;
+        var fp_arg_idx: usize = if (abi.current_cc == .win64) int_arg_idx else 0;
         // Per-overflow NSAA index for SysV. Mirror of
         // the caller-side counter in op_call.marshalCallArgs.
         // Both classes share the NSAA stream in declaration
@@ -783,6 +776,9 @@ pub fn compile(
     // D-292 C — throw / throw_ref uncaught exception (code 12 = uncaught_exception).
     var uncaught_exc_fixups: std.ArrayList(u32) = .empty;
     defer uncaught_exc_fixups.deinit(allocator);
+    // #364 — GC allocation helper returned 0 (code 20 = out_of_memory).
+    var oom_fixups: std.ArrayList(u32) = .empty;
+    defer oom_fixups.deinit(allocator);
     // ADR-0164 A3 / D-292 — memory oob (code 6) demuxed from bounds_fixups.
     var oob_fixups: std.ArrayList(u32) = .empty;
     defer oob_fixups.deinit(allocator);
@@ -877,6 +873,7 @@ pub fn compile(
         .null_ref_fixups = &null_ref_fixups,
         .cast_fail_fixups = &cast_fail_fixups,
         .uncaught_exc_fixups = &uncaught_exc_fixups,
+        .oom_fixups = &oom_fixups,
         .oob_fixups = &oob_fixups,
         .unaligned_atomic_fixups = &unaligned_atomic_fixups,
         .back_edge_interrupt_fixups = &back_edge_interrupt_fixups,
@@ -920,11 +917,12 @@ pub fn compile(
         // D-596 — liveness's operand-stack simulation must still agree with
         // what this loop does to `pushed_vregs`. Off unless the diagnostic is.
         if (parity_on) {
-            liveness_parity.check(func, pc, ins.op, pushed_vregs.items, labels.items);
+            liveness_parity.check(func, pc, ins.op, pushed_vregs.items);
         }
         // `end` / `else` always exit the dead region — emit's own
         // bookkeeping (label-stack pop / arm switch) must run.
         // Mirror of arm64/emit.zig:381-414.
+        ctx.arm_dead = zir.armDeadAt(func, pc);
         if (ins.op == .end or ins.op == .@"else") {
             dead_code = false;
         }
@@ -989,6 +987,8 @@ pub fn compile(
         // of the arm64 emit.zig logic, hoisted above the ctx
         // dispatcher because `.end` is in `collected_x86_64_ctx_ops`.
         const end_pre_pop_depth: u32 = if (ins.op == .end) @intCast(labels.items.len) else 0;
+        // The dispatch pops the label; a catch to a loop needs its header and params.
+        const end_loop: ?Label = if (ins.op == .end and labels.items.len > 0 and labels.items[labels.items.len - 1].kind == .loop) labels.items[labels.items.len - 1] else null;
         if (ins.op == .end and labels.items.len > 0 and open_try_tables.items.len > 0) {
             const top = open_try_tables.items[open_try_tables.items.len - 1];
             if (top.labels_depth == labels.items.len) {
@@ -1017,6 +1017,11 @@ pub fn compile(
                 while (probe_i < landing_pad_fixups.items.len) : (probe_i += 1) {
                     const fx = landing_pad_fixups.items[probe_i];
                     if (fx.target_labels_depth != end_pre_pop_depth) continue;
+                    // A loop's pad branches back to its header.
+                    if (end_loop != null) {
+                        any_payload = true;
+                        break;
+                    }
                     const k = eh_builder.entries.items[fx.entry_idx].kind;
                     // D-327: any _ref clause needs the per-clause path to emit the
                     // exnref reify call (even with 0 payload).
@@ -1047,6 +1052,17 @@ pub fn compile(
                         }
                     }
                 } else {
+                    // The label's values: a loop's params at its header, else the
+                    // results the end left on top.
+                    const label_vregs: []const u32 = if (end_loop) |*lp| lp.param_top_vregs[0..lp.param_arity] else pushed_vregs.items;
+                    // Decline rather than index past what exists: params `loop` did not capture,
+                    // or a vreg past `alloc.slots`. A result a frame minted for a body that ends
+                    // in a terminator (#399) is a real vreg, and this path writes the payload into
+                    // it; declining when it is past `alloc.slots` stays correct.
+                    if (end_loop) |lp| {
+                        if (lp.entry_stack_depth < lp.param_arity) return Error.AllocationMissing;
+                        for (label_vregs) |v| if (v >= alloc.slots.len) return Error.AllocationMissing;
+                    }
                     var jmp_placeholders: std.ArrayList(u32) = .empty;
                     defer jmp_placeholders.deinit(allocator);
                     // The block's fall-through path arrives here too and must not run
@@ -1072,8 +1088,8 @@ pub fn compile(
                         // caller-saved), so params written after survive. Win64 arg0
                         // = RCX, SysV = RDI (abi.current.entry_arg0_gpr).
                         if (is_ref) {
-                            if (pushed_vregs.items.len < 1) return Error.AllocationMissing;
-                            const exnref_vreg = pushed_vregs.items[pushed_vregs.items.len - 1];
+                            if (label_vregs.len < 1) return Error.AllocationMissing;
+                            const exnref_vreg = label_vregs[label_vregs.len - 1];
                             try buf.appendSlice(allocator, inst.encMovRR(.q, abi.current.entry_arg0_gpr, abi.runtime_ptr_save_gpr).slice());
                             try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(.rax, abi.runtime_ptr_save_gpr, @intCast(jit_abi.reify_exnref_fn_off)).slice());
                             // Win64: reifyExnref is a regular C-ABI fn that homes
@@ -1098,10 +1114,10 @@ pub fn compile(
                                 // vregs; for catch_ref the exnref is the TOP result, so
                                 // the base skips it.
                                 const extra: usize = if (is_ref) 1 else 0;
-                                if (pushed_vregs.items.len < params.len + extra) return Error.AllocationMissing;
-                                const base = pushed_vregs.items.len - params.len - extra;
+                                if (label_vregs.len < params.len + extra) return Error.AllocationMissing;
+                                const base = label_vregs.len - params.len - extra;
                                 for (params, 0..) |param, k| {
-                                    const target_vreg = pushed_vregs.items[base + k];
+                                    const target_vreg = label_vregs[base + k];
                                     const off: i32 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
                                     switch (param) {
                                         .f32, .f64 => {
@@ -1120,9 +1136,18 @@ pub fn compile(
                             }
                         }
 
-                        const jmp_off: u32 = @intCast(buf.items.len);
-                        try buf.appendSlice(allocator, inst.encJmpRel32(0).slice());
-                        try jmp_placeholders.append(allocator, jmp_off);
+                        if (end_loop) |lp| {
+                            // Wasm 3.0 §3.3.10.6 (try_table) — a catch to a loop is a
+                            // branch to it: the back-edge poll, then the header, as `br`.
+                            try op_control.emitBackEdgeInterruptPoll(allocator, &buf, &back_edge_interrupt_fixups, &back_edge_fuel_fixups, null);
+                            const at: u32 = @intCast(buf.items.len);
+                            const disp: i32 = @as(i32, @intCast(lp.target_byte_offset)) - @as(i32, @intCast(at)) - 5;
+                            try buf.appendSlice(allocator, inst.encJmpRel32(disp).slice());
+                        } else {
+                            const jmp_off: u32 = @intCast(buf.items.len);
+                            try buf.appendSlice(allocator, inst.encJmpRel32(0).slice());
+                            try jmp_placeholders.append(allocator, jmp_off);
+                        }
 
                         entry.landing_pad_pc = clause_start;
                         _ = landing_pad_fixups.swapRemove(i);
@@ -1134,6 +1159,95 @@ pub fn compile(
                             @as(i32, @intCast(fx_byte)) - 5;
                         inst.patchRel32(buf.items, fx_byte, 5, disp);
                     }
+                }
+            }
+            // Wasm 3.0 §3.3.10.6 (try_table) + §4.4.8 — a catch whose label is
+            // the function's own (target_labels_depth 0) is a `br` to the
+            // function body: the function returns the delivered values. This
+            // fires only at the function-level `end` (`end_pre_pop_depth == 0`,
+            // no enclosing block label), where `emitEndInter` has already laid
+            // the normal return. An outermost block's `end` also leaves `labels`
+            // empty after its pop, but its depth is 1, so it is excluded here and
+            // the function-label fixup stays pending until this true end. Append
+            // one pad per such clause, after the normal return so the
+            // fall-through never enters it, marshalling the payload into the ABI
+            // return registers and running the epilogue.
+            if (ins.op == .end and end_pre_pop_depth == 0 and landing_pad_fixups.items.len > 0) {
+                var i: usize = 0;
+                while (i < landing_pad_fixups.items.len) {
+                    const fx = landing_pad_fixups.items[i];
+                    if (fx.target_labels_depth != 0) {
+                        i += 1;
+                        continue;
+                    }
+                    const entry = &eh_builder.entries.items[fx.entry_idx];
+                    // This pad marshals into the register-class return ABI; a
+                    // memory-class / buffer-write return (> 2 results) wants the
+                    // indirect result buffer instead, so decline it to the interp.
+                    if (return_is_memory_class or buffer_write) return Error.UnsupportedOp;
+                    const clause_start: u32 = @intCast(buf.items.len);
+                    const is_ref = entry.kind == .catch_ref or entry.kind == .catch_all_ref;
+                    // The delivered values ARE the function's results, so marshal
+                    // the payload straight into the ABI return registers rather
+                    // than through the fall-through result vregs — those are dead
+                    // (unallocated) whenever the body reaches its end only by the
+                    // throw. Reg assignment mirrors `marshalReturnRegs`: results
+                    // in order, gpr {RAX,RDX} / xmm {XMM0,XMM1}, cap two per class.
+                    const gpr_result_regs = [_]abi.Gpr{ .rax, .rdx };
+                    const xmm_result_regs = [_]abi.Xmm{ .xmm0, .xmm1 };
+                    if (is_ref) {
+                        // Reify the exnref FIRST (the call clobbers caller-saved),
+                        // then move it from RAX to its return register before the
+                        // param loads overwrite RAX/RDX. It is the last result, a
+                        // ref, so its gpr index = the count of gpr-class params.
+                        try buf.appendSlice(allocator, inst.encMovRR(.q, abi.current.entry_arg0_gpr, abi.runtime_ptr_save_gpr).slice());
+                        try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(.rax, abi.runtime_ptr_save_gpr, @intCast(jit_abi.reify_exnref_fn_off)).slice());
+                        try op_call.emitShadowAlloc(allocator, &buf, outgoing_max_bytes);
+                        try buf.appendSlice(allocator, inst.encCallReg(.rax).slice());
+                        try op_call.emitShadowFree(allocator, &buf, outgoing_max_bytes);
+                        var exn_gpr_idx: u8 = 0;
+                        if (entry.tag_idx) |t| for (ctx.tagParams(t)) |p| switch (p) {
+                            .i32, .i64, .ref => exn_gpr_idx += 1,
+                            else => {},
+                        };
+                        if (exn_gpr_idx < gpr_result_regs.len and gpr_result_regs[exn_gpr_idx] != abi.return_gpr) {
+                            try buf.appendSlice(allocator, inst.encMovRR(.q, gpr_result_regs[exn_gpr_idx], abi.return_gpr).slice());
+                        }
+                    }
+                    // No homed-local reload here (unlike the intra-block pad): the
+                    // function returns at once, so its locals are dead, and the
+                    // epilogue's callee-saved-home restore gives the caller its
+                    // registers back. The return regs are caller-saved, untouched.
+                    if (entry.kind == .catch_ or entry.kind == .catch_ref) {
+                        const tag_idx = entry.tag_idx orelse return Error.UnsupportedOp;
+                        var gpr_used: u8 = 0;
+                        var xmm_used: u8 = 0;
+                        for (ctx.tagParams(tag_idx), 0..) |param, k| {
+                            const off: i32 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
+                            switch (param) {
+                                .f32, .f64 => {
+                                    // > 2 register-class results already declined above
+                                    // (return_is_memory_class), so the cap is never hit;
+                                    // decline rather than silently drop a result if it is.
+                                    if (xmm_used >= xmm_result_regs.len) return Error.UnsupportedOp;
+                                    const sse_kind: inst.SseScalarKind = if (param == .f32) .f32 else .f64;
+                                    try buf.appendSlice(allocator, inst.encMovssMovsdXmmMemBaseDisp32(sse_kind, false, xmm_result_regs[xmm_used], abi.runtime_ptr_save_gpr, off).slice());
+                                    xmm_used += 1;
+                                },
+                                .i32, .i64, .ref => {
+                                    if (gpr_used >= gpr_result_regs.len) return Error.UnsupportedOp;
+                                    try buf.appendSlice(allocator, inst.encMovR64FromMemDisp32(gpr_result_regs[gpr_used], abi.runtime_ptr_save_gpr, off).slice());
+                                    gpr_used += 1;
+                                },
+                                // v128 in an exception payload (8-byte slot) cannot
+                                // reach a 16-byte XMM return; decline to the interp.
+                                .v128 => return Error.UnsupportedOp,
+                            }
+                        }
+                    }
+                    try op_control.emitEpilogue(allocator, &buf, alloc, frame_bytes, uses_runtime_ptr, ctx.homing, home_save_base_disp);
+                    entry.landing_pad_pc = clause_start;
+                    _ = landing_pad_fixups.swapRemove(i);
                 }
             }
             continue;

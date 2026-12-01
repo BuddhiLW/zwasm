@@ -2,11 +2,12 @@
     .name = .zwasm_lint,
     .version = "0.0.0",
     .fingerprint = 0xc32bb62e48245125,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{
+        // zlinter keeps one branch per Zig minor; this follows the pinned one.
         .zlinter = .{
-            .url = "git+https://github.com/kurtwagner/zlinter?ref=0.16.x#9b4d67b9725e7137ac876cc628fe5dd2ca5a2681",
-            .hash = "zlinter-0.0.1-OjQ08c7oCwDIwhlde7eDKMACNTsqAhGXy5vB7GdfGobG",
+            .url = "git+https://github.com/kurtwagner/zlinter?ref=0.17.x#e1f92a1159a36fa301730596f742d0f66e60908d",
+            .hash = "zlinter-0.0.1-OjQ08aZsFgB3c_awcIosz3PylM-2Xui24XuPsEONY3n1",
         },
     },
     .paths = .{

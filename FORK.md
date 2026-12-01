@@ -5,6 +5,10 @@ This fork is the zwasm that [ClojureWasm](https://github.com/BuddhiLW/ClojureWas
 `main` plus the patches below, and cljw's `build.zig.zon` pins a commit of this
 `main`.
 
+**Base.** Upstream `main` at `25c9eb963` (v2.12.1, tag `db8a51b45`, plus three
+CI and test-runner commits), merged in by [#11](https://github.com/BuddhiLW/zwasm/pull/11).
+It needs Zig 0.17.1; the fork's earlier base (v2.7.0) declared 0.16.0.
+
 ## How patches move
 
 1. **Found in cljw.** A cljw card, a failing cljw test and a measured repro.
@@ -51,7 +55,9 @@ runtime thread and then called inside a `future` trapped
   this patch, 2 fail on cljw v1.15.3 (zwasm `d74e63b4`), both the `:interp`
   hops.
 
-**Upstream.** Not yet: waits for a cljw release carrying it.
+**Upstream.** Not yet: waits for a cljw release carrying it. Upstream v2.12.1
+still caches the first caller's limit on the `Runtime` and documents it as
+#695; on the v2.12.1 base the fork's change and its unit test apply unchanged.
 
 ### JIT by-name invoke served from `CompiledWasm.exports`
 
@@ -79,7 +85,22 @@ once at compile time.
   | `:interp`, either module | 463 to 496 | 600 to 649 (lookup unchanged; noise on a loaded host) |
 
 **Upstream.** Not yet: waits for a cljw release carrying it (fork CI green on all four platforms).
+Upstream v2.12.1 still resolves a by-name JIT invoke with `findExportFunc`;
+the fork's change and its unit test apply unchanged on that base. The
+before/after numbers above were measured on the v2.7.0 base and have not been
+re-measured on v2.12.1.
 
 ## Upstreamed
 
-None yet.
+These fixes were found from cljw and carried here until upstream merged its own
+PR for each. The fork now takes upstream's version and carries no diff for them.
+
+| Fix | Upstream PR | Upstream release |
+|---|---|---|
+| A wasi_snapshot_preview1-adapted component links and runs (`env::memory` and three WASI 0.2 rows served) | [zwasm#634](https://github.com/zwasm/zwasm/pull/634), `dd5cd32cc` | 2.11.0 |
+| Interpreter call-frame stack grows past 256, capped by `Runtime.max_frame_depth` | [zwasm#638](https://github.com/zwasm/zwasm/pull/638), `ee60d4718` | 2.11.0 |
+| Lowered component results allocated through the lower's own realloc | [zwasm#639](https://github.com/zwasm/zwasm/pull/639) | 2.9.0 |
+
+Upstream records the per-thread native-stack limit problem as a known
+limitation (#695) but has not changed the behaviour, so that patch is still
+carried above.

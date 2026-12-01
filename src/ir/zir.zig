@@ -365,8 +365,19 @@ pub const BlockKind = enum(u8) {
     try_table,
 };
 
+/// Wasm spec §5.4.1 (blocktype) — a block's type as the lowerer decoded it.
+/// Liveness reads the results to class the vregs it mints for a frame whose
+/// body ended in a terminator (#399); a `typeidx` resolves through the
+/// module's types.
+pub const BlockType = union(enum) {
+    empty,
+    single: ValType,
+    typeidx: u32,
+};
+
 pub const BlockInfo = struct {
     kind: BlockKind,
+    block_type: BlockType = .empty,
     start_inst: u32,
     end_inst: u32,
     /// Position of the matching `else` opcode for `if` frames that
@@ -382,6 +393,36 @@ pub const BlockInfo = struct {
 // unchanged.
 const zir_ops = @import("zir_ops.zig");
 pub const ZirOp = zir_ops.ZirOp;
+
+/// Wasm spec §3.3.8 — an instruction after which the operand stack is
+/// polymorphic. The lowerer marks the rest of its frame dead at each of these
+/// (`markUnreachable`) and emits nothing until that frame's `else` or `end`,
+/// so the ZIR instruction just before an `else` / `end` is one of these
+/// exactly when the arm it closes is dead. The emit and liveness both read
+/// it, so they agree on which arms are dead whatever values a dead arm left.
+pub fn isTerminator(op: ZirOp) bool {
+    return switch (op) {
+        .@"unreachable", .@"return", .br, .br_table, .throw, .throw_ref, .return_call, .return_call_indirect, .return_call_ref => true,
+        else => false,
+    };
+}
+
+/// Whether the arm that the `else` / `end` at `pc` closes is dead: the
+/// instruction before it is a terminator (see `isTerminator`).
+pub fn armDeadAt(func: *const ZirFunc, pc: usize) bool {
+    return pc > 0 and isTerminator(func.instrs.items[pc - 1].op);
+}
+
+/// Wasm spec §3.4.4 (if) — whether the `if` at `instr` has params and no
+/// else. Its else arm is then empty, so the cond=0 edge reaches the `end`
+/// with the params as the results: their vregs are the frame's merge, and a
+/// branch to the `if` moves what it carries into them. The emit and liveness
+/// both read it at `.if`.
+pub fn ifParamsAreMerge(func: *const ZirFunc, instr: ZirInstr) bool {
+    const params = (instr.extra >> 8) & 0xFF;
+    const results = instr.extra & 0xFF;
+    return params > 0 and params == results and func.blocks.items[instr.payload].else_inst == null;
+}
 
 pub const ZirInstr = struct {
     op: ZirOp,
@@ -932,7 +973,7 @@ test "ZirFunc: instrs grow via per-call allocator" {
     var f = ZirFunc.init(0, sig, &.{});
     defer f.deinit(std.testing.allocator);
 
-    const op0: ZirOp = @enumFromInt(0);
+    const op0: ZirOp = @fromBackingInt(@intCast(0));
     try f.instrs.append(std.testing.allocator, .{ .op = op0, .payload = 42, .extra = 0 });
     try f.instrs.append(std.testing.allocator, .{ .op = op0, .payload = 0, .extra = 7 });
 
@@ -942,16 +983,16 @@ test "ZirFunc: instrs grow via per-call allocator" {
 }
 
 test "ValType / BlockKind: enum tags are stable" {
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(ValType.i32));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(ValType.i64));
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(BlockKind.block));
-    try std.testing.expectEqual(@as(u8, 1), @intFromEnum(BlockKind.loop));
-    try std.testing.expectEqual(@as(u8, 2), @intFromEnum(BlockKind.if_then));
-    try std.testing.expectEqual(@as(u8, 3), @intFromEnum(BlockKind.else_open));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(ValType.i32));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(ValType.i64));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(BlockKind.block));
+    try std.testing.expectEqual(@as(u8, 1), @backingInt(BlockKind.loop));
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(BlockKind.if_then));
+    try std.testing.expectEqual(@as(u8, 3), @backingInt(BlockKind.else_open));
     // Wasm 3.0 EH addition: try_table comes after the pre-existing
     // 4 control-frame kinds (per ADR-0114 EH design; foundation
     // wiring at 10.E-3).
-    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(BlockKind.try_table));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(BlockKind.try_table));
 }
 
 test "FuncType holds slices without copying" {
@@ -973,7 +1014,7 @@ test "ZirOp: MVP opcodes are declared" {
         .@"i64.const",   .@"f32.const", .@"f64.const",  .@"memory.size", .@"memory.grow",
     };
     inline for (mvp) |op| {
-        _ = @intFromEnum(op);
+        _ = @backingInt(op);
     }
 }
 
@@ -992,7 +1033,7 @@ test "ZirOp: Wasm 2.0 / SIMD / 3.0 entries declared" {
         .@"__pseudo.frame_setup",
     };
     inline for (v2 ++ simd ++ v3 ++ phase34 ++ pseudo) |op| {
-        _ = @intFromEnum(op);
+        _ = @backingInt(op);
     }
 }
 
@@ -1001,8 +1042,7 @@ test "ZirOp: tag count meets §4.2 baseline" {
     // + Phase 3-4 reserved + JIT pseudo-ops). Treat 250 as a
     // conservative floor — the assertion guards against a future
     // accidental deletion of a swath of tags.
-    const fields = @typeInfo(ZirOp).@"enum".fields;
-    try std.testing.expect(fields.len >= 250);
+    try std.testing.expect(@typeInfo(ZirOp).@"enum".field_names.len >= 250);
 }
 
 test "PassDiagnostics: empty default + deinit no-op + populated free" {

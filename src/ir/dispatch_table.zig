@@ -16,6 +16,7 @@
 //! Zone 1 — imports `ir/zir.zig` only.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const zir = @import("zir.zig");
 
 pub const ZirOp = zir.ZirOp;
@@ -24,13 +25,25 @@ pub const ZirInstr = zir.ZirInstr;
 /// Compile-time count of declared `ZirOp` tags. Determines the
 /// fixed-array size of every dispatch slot. Adding a tag to
 /// `ZirOp` (a §4 deviation requiring an ADR) grows N_OPS.
-pub const N_OPS: comptime_int = @typeInfo(ZirOp).@"enum".fields.len;
+pub const N_OPS: comptime_int = @typeInfo(ZirOp).@"enum".field_names.len;
 
 pub const ParserCtx = opaque {};
 pub const InterpCtx = opaque {};
 pub const EmitCtx = opaque {};
 
 pub const ParseFn = *const fn (ctx: *ParserCtx, instr: *ZirInstr) anyerror!void;
+/// The link section that `interp/dispatch.zig`'s `runFrame` and every
+/// `InterpFn` handler sit in, so code laid out around the interpreter
+/// cannot move the handlers against the loop (#548, ADR-0236). The ELF
+/// name is a C identifier, so the linker defines `__start_zwasm_interp`
+/// / `__stop_zwasm_interp`, which `api/instance.zig`'s test reads.
+pub const text_section = switch (builtin.object_format) {
+    .elf => "zwasm_interp",
+    .macho => "__TEXT,__zwasm_interp",
+    .coff => ".text$zwasm_interp",
+    else => @compileError("no interpreter text section for this object format"),
+};
+
 pub const InterpFn = *const fn (ctx: *InterpCtx, instr: *const ZirInstr) anyerror!void;
 pub const EmitFn = *const fn (ctx: *EmitCtx, instr: *const ZirInstr) anyerror!void;
 
@@ -62,7 +75,7 @@ test "DispatchTable.init: every slot is null" {
 }
 
 test "DispatchTable: N_OPS matches ZirOp tag count" {
-    try std.testing.expectEqual(@typeInfo(ZirOp).@"enum".fields.len, N_OPS);
+    try std.testing.expectEqual(@typeInfo(ZirOp).@"enum".field_names.len, N_OPS);
 }
 
 test "DispatchTable: per-op slot can be set and read back" {
@@ -78,7 +91,7 @@ test "DispatchTable: per-op slot can be set and read back" {
         }
     };
     var t = DispatchTable.init();
-    const idx = @intFromEnum(ZirOp.@"i32.add");
+    const idx = @backingInt(ZirOp.@"i32.add");
     t.parsers[idx] = Stub.parse;
     t.interp[idx] = Stub.interp;
     t.jit_arm64[idx] = Stub.emit;
@@ -88,6 +101,6 @@ test "DispatchTable: per-op slot can be set and read back" {
     try std.testing.expect(t.jit_arm64[idx] != null);
     try std.testing.expect(t.jit_x86[idx] != null);
     // A neighbouring slot stays null.
-    const other = @intFromEnum(ZirOp.@"i32.sub");
+    const other = @backingInt(ZirOp.@"i32.sub");
     try std.testing.expect(t.parsers[other] == null);
 }

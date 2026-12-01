@@ -71,6 +71,7 @@
 //!   diff_runner_exe <corpus-dir> [--jit|--aot|--wasmer|--interp|--interp-all]
 //!                                [--versions-lock <path>]
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const zwasm = @import("zwasm");
@@ -149,7 +150,14 @@ const interp_all_deadline_ms: u64 = 480_000;
 pub fn main(init: std.process.Init) !void {
     zwasm.support.dbg.initFromEnv(init.environ_map.get("ZWASM_DEBUG"));
     const io = init.io;
-    const gpa = init.gpa;
+    // In a Debug build `init.gpa` records a stack trace on every alloc and
+    // free, and on macOS the unwind is not cached, so the engines under test
+    // spend most of their time there. A Debug build takes this allocator
+    // instead: it keeps the leak, double-free and write-after-free checks,
+    // and its reports name no allocation site.
+    var debug_gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
+    defer _ = debug_gpa.deinit();
+    const gpa = if (builtin.mode == .debug) debug_gpa.allocator() else init.gpa;
 
     var stdout_buf: [1024]u8 = undefined;
     var stdout_writer = std.Io.File.stdout().writerStreaming(io, &stdout_buf);
@@ -338,7 +346,7 @@ pub fn main(init: std.process.Init) !void {
     // Which `interp_slow_skips` rows matched a real corpus file this walk —
     // the gate fails on a row that matched none (stale entry), so the table
     // cannot silently outlive a renamed or deleted fixture.
-    var interp_enum_seen = [_]bool{false} ** interp_slow_skips.len;
+    var interp_enum_seen: [interp_slow_skips.len]bool = @splat(false);
 
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
@@ -346,7 +354,7 @@ pub fn main(init: std.process.Init) !void {
         if (!std.mem.endsWith(u8, entry.name, ".wasm")) continue;
         total += 1;
 
-        const fixture_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ corpus_dir, entry.name });
+        const fixture_path = try gpa.print("{s}/{s}", .{ corpus_dir, entry.name });
         defer gpa.free(fixture_path);
 
         // Enumerated slow-skip check for the gating `--interp` lane — BEFORE
@@ -869,7 +877,7 @@ fn wasmerCompare(
     // passed so the relative host scratch still resolves.
     // wasmer preopen syntax is `--mapdir <GUEST_DIR:HOST_DIR>` (single colon),
     // vs wasmtime's `--dir <HOST::GUEST>`.
-    const fixture_path = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ corpus_dir, name });
+    const fixture_path = try gpa.print("{s}/{s}", .{ corpus_dir, name });
     defer gpa.free(fixture_path);
     const wm_argv: []const []const u8 = if (needs_preopen)
         &.{ wasmer_path, "run", "--mapdir", "." ++ ":" ++ preopen_scratch, fixture_path }

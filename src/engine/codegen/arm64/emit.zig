@@ -38,7 +38,6 @@
 const std = @import("std");
 const liveness_parity = @import("../shared/liveness_parity.zig");
 const dbg = @import("../../../support/dbg.zig");
-const builtin = @import("builtin");
 
 const zir = @import("../../../ir/zir.zig");
 const sections = @import("../../../parse/sections.zig");
@@ -57,7 +56,6 @@ const regalloc = @import("../shared/regalloc.zig");
 const setup = @import("emit_setup.zig");
 const computeOutgoingMaxBytes = setup.computeOutgoingMaxBytes;
 const computeLocalLayout = setup.computeLocalLayout;
-const LocalLayout = setup.LocalLayout;
 const jit_abi = @import("../shared/jit_abi.zig");
 const exception_table = @import("../shared/exception_table.zig");
 const trap_registry = @import("../../../platform/trap_registry.zig"); // ADR-0202 D3
@@ -69,8 +67,8 @@ const build_options = @import("build_options");
 /// comptime const keeps the 3.0 `*.emit` symbols out of `-Dwasm=v1_0|v2_0`
 /// binaries (ADR-0073 "absent from binary"; ADR-0130 / D-230 leak fix). The arms
 /// are unreachable in sub-3.0 builds anyway (feature_level_check forbids lowering).
-const wasm_v3_plus = @intFromEnum(build_options.wasm_level) >=
-    @intFromEnum(@TypeOf(build_options.wasm_level).v3_0);
+const wasm_v3_plus = @backingInt(build_options.wasm_level) >=
+    @backingInt(@TypeOf(build_options.wasm_level).v3_0);
 
 const op_throw = @import("ops/wasm_3_0/throw.zig");
 const op_throw_ref = @import("ops/wasm_3_0/throw_ref.zig");
@@ -95,15 +93,9 @@ const op_simd_int_cmp_lane = @import("op_simd_int_cmp_lane.zig");
 const op_simd_float = @import("op_simd_float.zig");
 
 const Label = label_mod.Label;
-const LabelKind = label_mod.LabelKind;
-const Fixup = label_mod.Fixup;
-const FixupKind = label_mod.FixupKind;
 
 const Allocator = std.mem.Allocator;
 const ZirFunc = zir.ZirFunc;
-const ZirInstr = zir.ZirInstr;
-const ZirOp = zir.ZirOp;
-const Xn = inst.Xn;
 const EmitCtx = ctx_mod.EmitCtx;
 
 /// Re-export from `ctx.zig`. The error set lives there so
@@ -211,16 +203,11 @@ pub fn compile(
     //   arg-reg counter.
     // - Per-class stores: i32 → STR W, i64 → STR X, f32 → STR S,
     //   f64 → STR D. v128 / refs still surface as UnsupportedOp.
-    // - AAPCS64 §6.4.2 stack-arg lowering: when
-    //   a class would overflow (int > X7 or fp > V7), the arg
-    //   (and every subsequent arg of the SAME class) lands on
-    //   the caller's stack at `[X29, #16 + 8*stack_arg_idx]`
-    //   (the +16 skips the saved FP/LR pair pushed by the
-    //   `STP X29,X30,[SP,#-16]!` prologue). Per AAPCS64 each
-    //   class tracks its own overflow point independently;
-    //   they share one NSAA stream. Loaded into X16 (GPR
-    //   scratch) / V16 (FP scratch) and re-stored to the
-    //   local-slot at `[SP, p_idx*8]`.
+    // - AAPCS64 §6.4.2 stack-arg lowering: an arg past its
+    //   class's registers is read from the caller's stack at
+    //   `[X29, #16 + off]`, `off` per `abi.ArgCursor` (the +16
+    //   skips the saved FP/LR pair), loaded into X16 / V16 and
+    //   re-stored to its local slot.
     for (func.sig.params) |p| {
         switch (p) {
             // D-093: reftype params share the i64 gpr-class
@@ -275,8 +262,8 @@ pub fn compile(
     const buffer_write: bool = alloc.result_abi == .buffer_write;
     const indirect_result_slot_bytes: u32 = if (return_is_memory_class or buffer_write) 8 else 0;
     // Outgoing args (caller-side stack args)
-    // occupy the BOTTOM of the frame so the callee reads them at
-    // `[X29, #16 + 8*K]` (per AAPCS64 §6.4.2 stage C.13/C.14).
+    // occupy the BOTTOM of the frame so the callee reads them from
+    // `[X29, #16]` upward, at the offsets `abi.ArgCursor` gives.
     // Locals + spills shift upward by `local_base_off`.
     //   [SP + 0 .. outgoing_max-1]                     outgoing args
     //   [SP + outgoing_max .. +locals_bytes-1]         locals
@@ -287,7 +274,7 @@ pub fn compile(
     // _idx]` is 16-aligned (`encStrQImm` / `encLdrQImm` reject
     // misaligned imm12). The 0-7 byte rounding waste is bounded
     // and amortised against the v128-bearing path.
-    const outgoing_max_raw: u32 = computeOutgoingMaxBytes(func, func_sigs, module_types, num_imports);
+    const outgoing_max_raw: u32 = computeOutgoingMaxBytes(abi.stack_arg_packing, func, func_sigs, module_types, num_imports);
     const outgoing_max_bytes: u32 = if (layout.v128_count > 0) (outgoing_max_raw + 15) & ~@as(u32, 15) else outgoing_max_raw;
     const local_base_off: u32 = outgoing_max_bytes;
     const spill_base_off: u32 = local_base_off + locals_bytes;
@@ -465,27 +452,11 @@ pub fn compile(
         // checks `p_idx < num_params` and exits immediately since
         // p_idx now equals num_params.
     }
-    var int_arg_idx: u5 = 1; // X0 = runtime ptr; user int args from X1
-    var fp_arg_idx: u5 = 0; // V0..V7 for FP args
-    // Overflow-args byte cursor in the caller's outgoing-args
-    // region; reads at `[X29, #(16 + stack_byte_off)]` with +16
-    // skipping the saved FP/LR pair pushed by the prologue's
-    // pre-index STP.
-    //
-    // Standard AAPCS64 (Arm IHI 0055 §6.4.2 stage C.13/C.14):
-    // every scalar overflow consumes 8 bytes regardless of width.
-    //
-    // **Apple arm64 (macOS / iOS / watchOS / tvOS)**: per Apple's
-    // "Writing ARM64 Code for Apple Platforms" — stack overflow
-    // args use their NATURAL size with natural alignment, NOT a
-    // uniform 8-byte stride. Consecutive i32 + f32 thus pack into
-    // 4+4 bytes, not 8+8. The `apple_natural_packing` flag picks
-    // the appropriate cursor advance.
-    const apple_natural_packing: bool = builtin.target.os.tag == .macos or
-        builtin.target.os.tag == .ios or
-        builtin.target.os.tag == .watchos or
-        builtin.target.os.tag == .tvos;
-    var stack_byte_off: u32 = 0;
+    // Where each remaining param arrives is `abi.ArgCursor`'s — the rule the
+    // caller's `marshalCallArgs` walks. A stack param is read at
+    // `[X29, #(16 + off)]`, the +16 skipping the FP/LR pair the prologue's
+    // pre-index STP pushed.
+    var cursor: abi.ArgCursor = .{ .packing = abi.stack_arg_packing };
     while (p_idx < num_params) : (p_idx += 1) {
         // Param slot lives at
         // `[SP, #(local_base_off + layout.offsets[p_idx])]`. The
@@ -507,87 +478,56 @@ pub fn compile(
         const param_off_w: u14 = if (param_ty == .i32 or param_ty == .f32) @intCast(param_off_u) else 0;
         const param_off_x: u15 = if (param_ty == .i64 or param_ty == .f64 or param_ty == .ref) @intCast(param_off_u) else 0;
         const param_off_v128: u16 = if (param_ty == .v128) @intCast(param_off_u) else 0;
+        const loc = cursor.next(param_ty);
+        const stack_off_u: u32 = switch (loc) {
+            .stack => |off| 16 + off,
+            .gpr, .fpr => 0,
+        };
+        if (stack_off_u > (if (param_ty == .v128) @as(u32, 65520) else 32760)) return Error.UnsupportedOp;
         switch (param_ty) {
-            .i32 => {
-                if (int_arg_idx > 7) {
-                    const slot_size: u32 = if (apple_natural_packing) 4 else 8;
-                    const align_mask: u32 = slot_size - 1;
-                    stack_byte_off = (stack_byte_off + align_mask) & ~align_mask;
-                    const stack_off_u: u32 = 16 + stack_byte_off;
-                    if (stack_off_u > 32760) return Error.UnsupportedOp;
-                    const stack_off_w: u14 = @intCast(stack_off_u);
-                    try gpr.writeU32(allocator, &buf, inst.encLdrImmW(16, 29, stack_off_w));
+            .i32 => switch (loc) {
+                .stack => {
+                    try gpr.writeU32(allocator, &buf, inst.encLdrImmW(16, 29, @intCast(stack_off_u)));
                     try gpr.writeU32(allocator, &buf, inst.encStrImmW(16, 31, param_off_w));
-                    stack_byte_off += slot_size;
-                } else {
-                    try gpr.writeU32(allocator, &buf, inst.encStrImmW(int_arg_idx, 31, param_off_w));
-                    int_arg_idx += 1;
-                }
+                },
+                .gpr => |x| try gpr.writeU32(allocator, &buf, inst.encStrImmW(x, 31, param_off_w)),
+                .fpr => unreachable,
             },
             // D-093: reftype params share the i64 X-form
             // marshal path (8-byte gpr-class slot per ADR-0061).
-            .i64, .ref => {
-                if (int_arg_idx > 7) {
-                    stack_byte_off = (stack_byte_off + 7) & ~@as(u32, 7);
-                    const stack_off_u: u32 = 16 + stack_byte_off;
-                    if (stack_off_u > 32760) return Error.UnsupportedOp;
-                    const stack_off: u15 = @intCast(stack_off_u);
-                    try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, 29, stack_off));
+            .i64, .ref => switch (loc) {
+                .stack => {
+                    try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, 29, @intCast(stack_off_u)));
                     try gpr.writeU32(allocator, &buf, inst.encStrImm(16, 31, param_off_x));
-                    stack_byte_off += 8;
-                } else {
-                    try gpr.writeU32(allocator, &buf, inst.encStrImm(int_arg_idx, 31, param_off_x));
-                    int_arg_idx += 1;
-                }
+                },
+                .gpr => |x| try gpr.writeU32(allocator, &buf, inst.encStrImm(x, 31, param_off_x)),
+                .fpr => unreachable,
             },
-            .f32 => {
-                if (fp_arg_idx > 7) {
-                    const slot_size: u32 = if (apple_natural_packing) 4 else 8;
-                    const align_mask: u32 = slot_size - 1;
-                    stack_byte_off = (stack_byte_off + align_mask) & ~align_mask;
-                    const stack_off_u: u32 = 16 + stack_byte_off;
-                    if (stack_off_u > 32760) return Error.UnsupportedOp;
-                    const stack_off: u14 = @intCast(stack_off_u);
-                    try gpr.writeU32(allocator, &buf, inst.encLdrSImm(16, 29, stack_off));
+            .f32 => switch (loc) {
+                .stack => {
+                    try gpr.writeU32(allocator, &buf, inst.encLdrSImm(16, 29, @intCast(stack_off_u)));
                     try gpr.writeU32(allocator, &buf, inst.encStrSImm(16, 31, param_off_w));
-                    stack_byte_off += slot_size;
-                } else {
-                    try gpr.writeU32(allocator, &buf, inst.encStrSImm(fp_arg_idx, 31, param_off_w));
-                    fp_arg_idx += 1;
-                }
+                },
+                .fpr => |v| try gpr.writeU32(allocator, &buf, inst.encStrSImm(v, 31, param_off_w)),
+                .gpr => unreachable,
             },
-            .f64 => {
-                if (fp_arg_idx > 7) {
-                    stack_byte_off = (stack_byte_off + 7) & ~@as(u32, 7);
-                    const stack_off_u: u32 = 16 + stack_byte_off;
-                    if (stack_off_u > 32760) return Error.UnsupportedOp;
-                    const stack_off: u15 = @intCast(stack_off_u);
-                    try gpr.writeU32(allocator, &buf, inst.encLdrDImm(16, 29, stack_off));
+            .f64 => switch (loc) {
+                .stack => {
+                    try gpr.writeU32(allocator, &buf, inst.encLdrDImm(16, 29, @intCast(stack_off_u)));
                     try gpr.writeU32(allocator, &buf, inst.encStrDImm(16, 31, param_off_x));
-                    stack_byte_off += 8;
-                } else {
-                    try gpr.writeU32(allocator, &buf, inst.encStrDImm(fp_arg_idx, 31, param_off_x));
-                    fp_arg_idx += 1;
-                }
+                },
+                .fpr => |v| try gpr.writeU32(allocator, &buf, inst.encStrDImm(v, 31, param_off_x)),
+                .gpr => unreachable,
             },
-            // v128 param marshal per AAPCS64
-            // §6.4 SIMD calling convention. v128 args arrive in
-            // V0..V7; stash via `STR Q V<n>, [SP, #param_off_v128]`.
-            // Overflow path per §6.4.2 stage C.4: align next stack
-            // arg to 16, then load 16 bytes.
-            .v128 => {
-                if (fp_arg_idx > 7) {
-                    stack_byte_off = (stack_byte_off + 15) & ~@as(u32, 15);
-                    const stack_off_u: u32 = 16 + stack_byte_off;
-                    if (stack_off_u > 65520) return Error.UnsupportedOp;
-                    const stack_off: u16 = @intCast(stack_off_u);
-                    try gpr.writeU32(allocator, &buf, inst_neon.encLdrQImm(16, 29, stack_off));
+            // v128 param per AAPCS64 §6.4 SIMD calling convention: V0..V7,
+            // then a 16-byte, 16-aligned stack slot (§6.4.2 stage C.4).
+            .v128 => switch (loc) {
+                .stack => {
+                    try gpr.writeU32(allocator, &buf, inst_neon.encLdrQImm(16, 29, @intCast(stack_off_u)));
                     try gpr.writeU32(allocator, &buf, inst_neon.encStrQImm(16, 31, param_off_v128));
-                    stack_byte_off += 16;
-                } else {
-                    try gpr.writeU32(allocator, &buf, inst_neon.encStrQImm(fp_arg_idx, 31, param_off_v128));
-                    fp_arg_idx += 1;
-                }
+                },
+                .fpr => |v| try gpr.writeU32(allocator, &buf, inst_neon.encStrQImm(v, 31, param_off_v128)),
+                .gpr => unreachable,
             },
         }
     }
@@ -742,6 +682,9 @@ pub fn compile(
     // D-292 C — throw / throw_ref uncaught exception (code 12 = uncaught_exception).
     var uncaught_exc_fixups: std.ArrayList(u32) = .empty;
     defer uncaught_exc_fixups.deinit(allocator);
+    // #364 — GC allocation helper returned 0 (code 20 = out_of_memory).
+    var oom_fixups: std.ArrayList(u32) = .empty;
+    defer oom_fixups.deinit(allocator);
     // ADR-0164 A3 / D-292 — memory oob (code 6) demuxed from bounds_fixups.
     var oob_fixups: std.ArrayList(u32) = .empty;
     defer oob_fixups.deinit(allocator);
@@ -817,7 +760,8 @@ pub fn compile(
     // Per-catch landing_pad_pc forward fixups. Each
     // `try_table.emit` appends one per catch clause; the matching
     // catch-label's `end` patches `Builder.entries[i].landing_pad_pc`
-    // to the post-end buf offset.
+    // to the post-end buf offset; a `loop` label's pad there branches
+    // back to the loop's header.
     var landing_pad_fixups: std.ArrayList(exception_table.LandingPadFixup) = .empty;
     defer landing_pad_fixups.deinit(allocator);
 
@@ -846,6 +790,7 @@ pub fn compile(
         .null_ref_fixups = &null_ref_fixups,
         .cast_fail_fixups = &cast_fail_fixups,
         .uncaught_exc_fixups = &uncaught_exc_fixups,
+        .oom_fixups = &oom_fixups,
         .oob_fixups = &oob_fixups,
         .back_edge_interrupt_fixups = &back_edge_interrupt_fixups,
         .back_edge_fuel_fixups = &back_edge_fuel_fixups,
@@ -887,7 +832,7 @@ pub fn compile(
     for (func.instrs.items, 0..) |ins, pc| {
         // D-596 — mirror of the x86_64 call; see `shared/liveness_parity.zig`.
         if (parity_on) {
-            liveness_parity.check(func, pc, ins.op, pushed_vregs.items, labels.items);
+            liveness_parity.check(func, pc, ins.op, pushed_vregs.items);
         }
         // Diagnostic surface: on any error return
         // from the per-op switch below, surface the failing op
@@ -904,6 +849,7 @@ pub fn compile(
         // label stack / emit function epilogue; `else` to switch
         // to the else-arm of an if. Both are needed for emit's
         // own bookkeeping to stay aligned with the block nesting.
+        ctx.arm_dead = zir.armDeadAt(func, pc);
         if (ins.op == .end or ins.op == .@"else") {
             dead_code = false;
         }
@@ -1622,17 +1568,14 @@ pub fn compile(
             // the dropped-flag byte at `[r15+ptr_off]+idx`. No
             // operands consumed; no result pushed. validator already
             // bounds-checks the index, so no trap path needed.
-            .@"data.drop" => {
-                if (ins.payload >= 4096) return Error.UnsupportedOp;
-                try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, jit_abi.data_dropped_ptr_off));
+            // `baseOffLarge` reaches byte offsets (= idx) below 2^24.
+            .@"data.drop", .@"elem.drop" => {
+                if (ins.payload >= (1 << 24)) return Error.UnsupportedOp;
+                const ptr_off = if (ins.op == .@"data.drop") jit_abi.data_dropped_ptr_off else jit_abi.elem_dropped_ptr_off;
+                try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, ptr_off));
+                const flag = try gpr.baseOffLarge(allocator, &buf, 16, 16, @intCast(ins.payload), 4095);
                 try gpr.writeU32(allocator, &buf, inst.encMovzImm16(17, 1));
-                try gpr.writeU32(allocator, &buf, inst.encStrbImm(17, 16, @intCast(ins.payload)));
-            },
-            .@"elem.drop" => {
-                if (ins.payload >= 4096) return Error.UnsupportedOp;
-                try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, jit_abi.elem_dropped_ptr_off));
-                try gpr.writeU32(allocator, &buf, inst.encMovzImm16(17, 1));
-                try gpr.writeU32(allocator, &buf, inst.encStrbImm(17, 16, @intCast(ins.payload)));
+                try gpr.writeU32(allocator, &buf, inst.encStrbImm(17, flag.base, @intCast(flag.off)));
             },
             // Table ops (per ADR-0058):
             // table.get / table.set / table.size — bounds-checked
@@ -1685,7 +1628,12 @@ pub fn compile(
                     //     JMP to the common continuation. exnref push
                     //     (.catch_ref / .catch_all_ref) is v0.2 scope
                     //     per ADR-0120 §3.
+                    //   - a `loop` label: the values go to the loop's
+                    //     params and the prelude ends in a branch to its
+                    //     header, as `br` to the loop does (#369).
                     const popped_depth: u32 = @intCast(labels.items.len);
+                    // emitEndIntra pops the label; a catch to a loop needs its header and params.
+                    const end_loop: ?Label = if (labels.items[labels.items.len - 1].kind == .loop) labels.items[labels.items.len - 1] else null;
                     try op_control.emitEndIntra(&ctx, &ins);
                     if (landing_pad_fixups.items.len > 0) {
                         // Detect if any matching clause needs a prelude.
@@ -1698,6 +1646,11 @@ pub fn compile(
                         while (probe_i < landing_pad_fixups.items.len) : (probe_i += 1) {
                             const fx = landing_pad_fixups.items[probe_i];
                             if (fx.target_labels_depth != popped_depth) continue;
+                            // A loop's pad branches back to its header.
+                            if (end_loop != null) {
+                                any_payload = true;
+                                break;
+                            }
                             const k = eh_builder.entries.items[fx.entry_idx].kind;
                             // D-327: any _ref clause needs the per-clause path to
                             // emit the exnref reify call (even with 0 payload).
@@ -1736,6 +1689,17 @@ pub fn compile(
                             // emit JMP-to-common placeholder, patch
                             // landing_pad_pc. After all matching fixups,
                             // patch JMPs to common_pc = buf.items.len.
+                            // The label's values: a loop's params at its header, else
+                            // the results the end left on top.
+                            const label_vregs: []const u32 = if (end_loop) |*lp| lp.param_top_vregs[0..lp.param_arity] else pushed_vregs.items;
+                            // Decline rather than index past what exists: params `loop` did not capture,
+                            // or a vreg past `alloc.slots`. A result a frame minted for a body that ends
+                            // in a terminator (#399) is a real vreg, and this path writes the payload into
+                            // it; declining when it is past `alloc.slots` stays correct.
+                            if (end_loop) |lp| {
+                                if (lp.entry_stack_depth < lp.param_arity) return Error.AllocationMissing;
+                                for (label_vregs) |v| if (v >= alloc.slots.len) return Error.AllocationMissing;
+                            }
                             var jmp_placeholders: std.ArrayList(u32) = .empty;
                             defer jmp_placeholders.deinit(allocator);
                             // The block's fall-through path arrives here too and must not run
@@ -1763,8 +1727,8 @@ pub fn compile(
                                 // params (written after) survive. BLR reify_exnref_fn(rt);
                                 // store X0 (= *Exception). Cohort-safe: X19 callee-saved.
                                 if (is_ref) {
-                                    if (pushed_vregs.items.len < 1) return Error.AllocationMissing;
-                                    const exnref_vreg = pushed_vregs.items[pushed_vregs.items.len - 1];
+                                    if (label_vregs.len < 1) return Error.AllocationMissing;
+                                    const exnref_vreg = label_vregs[label_vregs.len - 1];
                                     try gpr.writeU32(allocator, &buf, inst.encOrrReg(0, 31, abi.runtime_ptr_save_gpr)); // MOV X0, X19
                                     try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, @intCast(jit_abi.reify_exnref_fn_off)));
                                     try gpr.writeU32(allocator, &buf, inst.encBLR(16));
@@ -1785,10 +1749,10 @@ pub fn compile(
                                         // tag params are the deepest np (base skips the
                                         // exnref slot).
                                         const extra: usize = if (is_ref) 1 else 0;
-                                        if (pushed_vregs.items.len < params.len + extra) return Error.AllocationMissing;
-                                        const base = pushed_vregs.items.len - params.len - extra;
+                                        if (label_vregs.len < params.len + extra) return Error.AllocationMissing;
+                                        const base = label_vregs.len - params.len - extra;
                                         for (params, 0..) |param, k| {
-                                            const target_vreg = pushed_vregs.items[base + k];
+                                            const target_vreg = label_vregs[base + k];
                                             const slot_off: u14 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
                                             switch (param) {
                                                 .f32, .f64 => {
@@ -1810,10 +1774,19 @@ pub fn compile(
                                     }
                                 }
 
-                                // Emit JMP placeholder to common_pc.
-                                const jmp_off: u32 = @intCast(buf.items.len);
-                                try gpr.writeU32(allocator, &buf, inst.encB(0));
-                                try jmp_placeholders.append(allocator, jmp_off);
+                                if (end_loop) |lp| {
+                                    // Wasm 3.0 §3.3.10.6 (try_table) — a catch to a loop is
+                                    // a branch to it: the back-edge poll, then the header,
+                                    // as `br`.
+                                    try op_control.emitBackEdgeInterruptPoll(&ctx, null);
+                                    const at: u32 = @intCast(buf.items.len);
+                                    try gpr.writeU32(allocator, &buf, inst.encB(try gpr.rel(i26, at, lp.target_byte_offset)));
+                                } else {
+                                    // Emit JMP placeholder to common_pc.
+                                    const jmp_off: u32 = @intCast(buf.items.len);
+                                    try gpr.writeU32(allocator, &buf, inst.encB(0));
+                                    try jmp_placeholders.append(allocator, jmp_off);
+                                }
 
                                 entry.landing_pad_pc = clause_start;
                                 _ = landing_pad_fixups.swapRemove(i);
@@ -1822,9 +1795,7 @@ pub fn compile(
                             // Patch all JMPs to common_pc.
                             const common_pc: u32 = @intCast(buf.items.len);
                             for (jmp_placeholders.items) |jmp_off| {
-                                const disp_bytes: i32 = @intCast(@as(i64, common_pc) - @as(i64, jmp_off));
-                                const disp_words: i32 = @divExact(disp_bytes, 4);
-                                const enc = inst.encB(disp_words);
+                                const enc = inst.encB(try gpr.rel(i26, jmp_off, common_pc));
                                 std.mem.writeInt(u32, buf.items[jmp_off..][0..4], enc, .little);
                             }
                         }
@@ -1832,14 +1803,11 @@ pub fn compile(
                     continue;
                 }
                 // Function-level end (labels stack is empty).
-                // D-093: when the function body terminates
-                // via a dead-fall-through loop (the function
-                // never returns at runtime; an infinite loop or
-                // br target above the function), pushed_vregs
-                // may carry a placeholder vreg 0 with no
-                // allocation entry. The marshal code would
-                // be unreachable at runtime regardless, so skip
-                // when top_vreg has no slot entry.
+                // D-093: `marshalFunctionReturn` skips a result
+                // vreg with no slot entry. The dead-fall-through
+                // pad that produced one (vreg 0 before any vreg
+                // was minted) mints a real vreg since #399; the
+                // guard stays.
                 // D-093: multi-result function return marshal
                 // via shared op_control helper (mirrors the per-arch
                 // X0..X7 / V0..V7 AAPCS64 ABI).
@@ -1869,11 +1837,92 @@ pub fn compile(
                 try gpr.writeU32(allocator, &buf, encLdpFpLrPostIdx());
                 try gpr.writeU32(allocator, &buf, inst.encRet(abi.link_register));
                 for (return_fixups.items) |fx_byte| {
-                    const disp_words: i32 = @divExact(
-                        @as(i32, @intCast(epilogue_byte)) - @as(i32, @intCast(fx_byte)),
-                        4,
-                    );
+                    const disp_words = try gpr.rel(i26, fx_byte, epilogue_byte);
                     std.mem.writeInt(u32, buf.items[fx_byte..][0..4], inst.encB(disp_words), .little);
+                }
+
+                // Wasm 3.0 §3.3.10.6 (try_table) + §4.4.8 — a catch whose label
+                // is the function's own (target_labels_depth 0) is a `br` to the
+                // function body: the function returns the delivered values. The
+                // intra path above only patches depths ≥ 1, so such a clause is
+                // still unresolved here. Append one pad per clause that marshals
+                // the payload into the AAPCS64 return registers and branches to
+                // the epilogue, as `br <func>` does. The delivered values ARE the
+                // function's results, so marshal the payload straight into the
+                // return regs rather than through the fall-through result vregs —
+                // those are dead (unallocated) when the body reaches its end only
+                // by the throw. Reg assignment mirrors `marshalFunctionReturn`:
+                // results in order, gpr X0.. / fp V0...
+                {
+                    var i: usize = 0;
+                    while (i < landing_pad_fixups.items.len) {
+                        const fx = landing_pad_fixups.items[i];
+                        if (fx.target_labels_depth != 0) {
+                            i += 1;
+                            continue;
+                        }
+                        const entry = &eh_builder.entries.items[fx.entry_idx];
+                        // This pad marshals into the register-class return ABI; a
+                        // memory-class / buffer-write return (> 2 results) wants
+                        // the indirect result buffer, so decline it to the interp.
+                        if (return_is_memory_class or buffer_write) return Error.UnsupportedOp;
+                        const clause_start: u32 = @intCast(buf.items.len);
+                        const is_ref = entry.kind == .catch_ref or entry.kind == .catch_all_ref;
+                        if (is_ref) {
+                            // Reify the exnref FIRST (the call clobbers caller-
+                            // saved), then move it from X0 to its return register
+                            // before the param loads overwrite X0.. It is the last
+                            // result, a ref, so its gpr index = the count of gpr
+                            // params.
+                            try gpr.writeU32(allocator, &buf, inst.encOrrReg(0, 31, abi.runtime_ptr_save_gpr)); // MOV X0, X19
+                            try gpr.writeU32(allocator, &buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, @intCast(jit_abi.reify_exnref_fn_off)));
+                            try gpr.writeU32(allocator, &buf, inst.encBLR(16));
+                            var exn_gpr_idx: u8 = 0;
+                            if (entry.tag_idx) |t| for (ctx.tagParams(t)) |p| switch (p) {
+                                .i32, .i64, .ref => exn_gpr_idx += 1,
+                                else => {},
+                            };
+                            if (exn_gpr_idx != 0 and exn_gpr_idx < 8) {
+                                try gpr.writeU32(allocator, &buf, inst.encOrrReg(@intCast(exn_gpr_idx), 31, 0)); // MOV X<idx>, X0
+                            }
+                        }
+                        // No homed-local reload here (unlike the intra-block pad):
+                        // the function returns at once, so its locals are dead, and
+                        // the epilogue's callee-saved-home restore gives the caller
+                        // its registers back. The return regs are caller-saved.
+                        if (entry.kind == .catch_ or entry.kind == .catch_ref) {
+                            const tag_idx = entry.tag_idx orelse return Error.UnsupportedOp;
+                            var n_gpr: u8 = 0;
+                            var n_fp: u8 = 0;
+                            for (ctx.tagParams(tag_idx), 0..) |param, k| {
+                                const slot_off: u14 = @intCast(jit_abi.eh_payload_buf_off + k * 8);
+                                switch (param) {
+                                    .f32, .f64 => {
+                                        if (n_fp >= 8) return Error.UnsupportedOp;
+                                        const word = if (param == .f32)
+                                            inst.encLdrSImm(@intCast(n_fp), abi.runtime_ptr_save_gpr, slot_off)
+                                        else
+                                            inst.encLdrDImm(@intCast(n_fp), abi.runtime_ptr_save_gpr, slot_off);
+                                        try gpr.writeU32(allocator, &buf, word);
+                                        n_fp += 1;
+                                    },
+                                    .i32, .i64, .ref => {
+                                        if (n_gpr >= 8) return Error.UnsupportedOp;
+                                        try gpr.writeU32(allocator, &buf, inst.encLdrImm(@intCast(n_gpr), abi.runtime_ptr_save_gpr, slot_off));
+                                        n_gpr += 1;
+                                    },
+                                    // v128 in an exception payload (8-byte slot)
+                                    // cannot reach a 16-byte V return; decline.
+                                    .v128 => return Error.UnsupportedOp,
+                                }
+                            }
+                        }
+                        const at: u32 = @intCast(buf.items.len);
+                        const disp_words = try gpr.rel(i26, at, epilogue_byte);
+                        try gpr.writeU32(allocator, &buf, inst.encB(disp_words));
+                        entry.landing_pad_pc = clause_start;
+                        _ = landing_pad_fixups.swapRemove(i);
+                    }
                 }
 
                 // Trap stub: emitted after the regular RET when the
@@ -1908,10 +1957,6 @@ pub fn compile(
                     try gpr.writeU32(allocator, &buf, encLdpFpLrPostIdx());
                     try gpr.writeU32(allocator, &buf, inst.encRet(abi.link_register));
                     for (bounds_fixups.items) |fx_byte| {
-                        const disp_words: i32 = @divExact(
-                            @as(i32, @intCast(trap_byte)) - @as(i32, @intCast(fx_byte)),
-                            4,
-                        );
                         const orig = std.mem.readInt(u32, buf.items[fx_byte..][0..4], .little);
                         // Distinguish the placeholder shape by opcode:
                         //   bits 31..26 == 0b000101 → unconditional B
@@ -1919,10 +1964,10 @@ pub fn compile(
                         //   bits 31..24 == 0x54     → B.cond (bounds /
                         //                  sig-mismatch / trap variants).
                         const new_word: u32 = if ((orig >> 26) == 0b000101)
-                            inst.encB(disp_words)
+                            inst.encB(try gpr.rel(i26, fx_byte, trap_byte))
                         else blk: {
-                            const cond: inst.Cond = @enumFromInt(@as(u4, @intCast(orig & 0xF)));
-                            break :blk inst.encBCond(cond, disp_words);
+                            const cond: inst.Cond = @fromBackingInt(@intCast(@as(u4, @intCast(orig & 0xF))));
+                            break :blk inst.encBCond(cond, try gpr.rel(i19, fx_byte, trap_byte));
                         };
                         std.mem.writeInt(u32, buf.items[fx_byte..][0..4], new_word, .little);
                     }
@@ -1974,19 +2019,15 @@ pub fn compile(
                         try gpr.writeU32(a, b, encLdpFpLrPostIdx());
                         try gpr.writeU32(a, b, inst.encRet(abi.link_register));
                         for (fixups) |fx_byte| {
-                            const disp_words: i32 = @divExact(
-                                @as(i32, @intCast(stub_byte)) - @as(i32, @intCast(fx_byte)),
-                                4,
-                            );
                             const orig = std.mem.readInt(u32, b.items[fx_byte..][0..4], .little);
                             // Opcode-shape dispatch (mirror of the generic stub patch):
                             //   bits 31..26 == 0b000101 → unconditional B (`unreachable`);
                             //   else                    → B.cond (call_indirect variants).
                             const new_word: u32 = if ((orig >> 26) == 0b000101)
-                                inst.encB(disp_words)
+                                inst.encB(try gpr.rel(i26, fx_byte, stub_byte))
                             else blk: {
-                                const cond: inst.Cond = @enumFromInt(@as(u4, @intCast(orig & 0xF)));
-                                break :blk inst.encBCond(cond, disp_words);
+                                const cond: inst.Cond = @fromBackingInt(@intCast(@as(u4, @intCast(orig & 0xF))));
+                                break :blk inst.encBCond(cond, try gpr.rel(i19, fx_byte, stub_byte));
                             };
                             std.mem.writeInt(u32, b.items[fx_byte..][0..4], new_word, .little);
                         }
@@ -2011,6 +2052,8 @@ pub fn compile(
                 try EmitCindStub.emit(allocator, &buf, cast_fail_fixups.items, 11, frame_bytes);
                 // D-292 C — throw / throw_ref uncaught exception (unconditional B → code 12).
                 try EmitCindStub.emit(allocator, &buf, uncaught_exc_fixups.items, 12, frame_bytes);
+                // #364 — GC allocation helper returned 0 (B.EQ → code 20 = out_of_memory).
+                try EmitCindStub.emit(allocator, &buf, oom_fixups.items, 20, frame_bytes);
                 // ADR-0202 D3 — capture the oob (kind=6) stub's byte offset for
                 // the trap registry's PC-redirect target. `EmitCindStub.emit`
                 // sets stub_byte = b.items.len on entry then skips emission when
@@ -2066,12 +2109,8 @@ pub fn compile(
                     // its const-pool entry (signed offset / 4 bytes).
                     for (simd_const_fixups.items) |fx| {
                         const target_byte: u32 = pool_byte + fx.const_idx * 16;
-                        const disp_words: i32 = @divExact(
-                            @as(i32, @intCast(target_byte)) - @as(i32, @intCast(fx.byte_offset)),
-                            4,
-                        );
                         const orig = std.mem.readInt(u32, buf.items[fx.byte_offset..][0..4], .little);
-                        const patched = inst_neon.patchLdrLiteralQImm19(orig, @intCast(disp_words));
+                        const patched = inst_neon.patchLdrLiteralQImm19(orig, try gpr.rel(i19, fx.byte_offset, target_byte));
                         std.mem.writeInt(u32, buf.items[fx.byte_offset..][0..4], patched, .little);
                     }
                 }

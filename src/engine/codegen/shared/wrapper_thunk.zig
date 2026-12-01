@@ -40,6 +40,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const jit_abi = @import("jit_abi.zig");
+const a64 = @import("../arm64/inst.zig");
 const FuncType = @import("../../../ir/zir.zig").FuncType;
 
 /// Wrapper thunk emit parameters. The caller
@@ -77,6 +78,9 @@ pub const Error = error{
     UnsupportedOp,
     /// Allocator out of memory during byte buffer growth.
     OutOfMemory,
+    /// The wrapper's call cannot reach the body: a fact about the module's
+    /// size, not the signature, so the linker declines the module.
+    DisplacementOverflow,
 };
 
 /// Emit a wrapper thunk for the given function. Per-arch
@@ -399,6 +403,9 @@ pub fn emitX8664Win64(
     if (n_results == 3 and results_all_gpr) {
         try bytes.appendSlice(allocator, &.{ 0x48, 0x83, 0xEC, 0x28 }); // SUB RSP, 0x28
         if (n_params == 1) {
+            // The GPR load below is the only marshalling here; an FP param
+            // would leave XMM2, where the body reads it, unwritten (#618).
+            if (!all_gpr_class(params.sig.params)) return Error.UnsupportedOp;
             // 1-arg: load a0 into R8 (body's a0 slot) while R8 still = args ptr,
             // then swap RCX↔RDX so body sees RCX=&results, RDX=rt.
             try bytes.appendSlice(allocator, &.{ 0x4D, 0x8B, 0x00 }); // MOV R8, [R8]  (a0)
@@ -556,7 +563,7 @@ fn emitAarch64(allocator: std.mem.Allocator, params: EmitParams) Error!EmitOutpu
     try writeInsn(allocator, &bytes, 0xA9BF7BE1);
     // Precompute each param's load word + whether its dest is X2 (the args base).
     var load_words: [7]u32 = undefined;
-    var load_is_base: [7]bool = [_]bool{false} ** 7;
+    var load_is_base: [7]bool = @splat(false);
     {
         var gpr_n: u32 = 0;
         var fp_n: u32 = 0;
@@ -615,13 +622,10 @@ fn emitBLAarch64(
     params: EmitParams,
     pre_offset: u32,
 ) Error!void {
-    const bl_site: i64 = @as(i64, @intCast(params.thunk_offset)) +
-        @as(i64, @intCast(pre_offset));
-    const disp_bytes: i64 = @as(i64, @intCast(params.body_offset)) - bl_site;
-    if (@mod(disp_bytes, 4) != 0) return Error.UnsupportedOp;
-    const disp_words: i32 = @intCast(@divExact(disp_bytes, 4));
-    const imm26: u32 = @bitCast(disp_words);
-    try writeInsn(allocator, bytes, 0x94000000 | (imm26 & 0x03FFFFFF));
+    const bl_site: u64 = @as(u64, params.thunk_offset) + pre_offset;
+    // A module's code size sets the distance (imm26: ±128 MiB).
+    const disp_words = a64.wordDisp(i26, bl_site, params.body_offset) orelse return Error.DisplacementOverflow;
+    try writeInsn(allocator, bytes, a64.encBL(disp_words));
 }
 
 fn writeInsn(allocator: std.mem.Allocator, bytes: *std.ArrayList(u8), word: u32) Error!void {
@@ -1026,6 +1030,15 @@ test "wrapper_thunk: emitX8664Win64 1-arg 3-int MEMORY-class (i32) -> (i32, i32,
     try testing.expectEqualSlices(u8, &.{ 0x31, 0xC0, 0xC3 }, out.bytes[19..22]);
 }
 
+test "wrapper_thunk: emitX8664Win64 1-arg 3-int MEMORY-class with an FP param → UnsupportedOp (#618)" {
+    const VT = @import("../../../ir/zir.zig").ValType;
+    const results = [_]VT{ .i32, .i32, .i32 };
+    for ([_]VT{ .f32, .f64 }) |p0| {
+        const p = [_]VT{p0};
+        try testing.expectError(Error.UnsupportedOp, emitX8664Win64(testing.allocator, .{ .sig = .{ .params = &p, .results = &results }, .body_offset = 400, .thunk_offset = 0 }));
+    }
+}
+
 test "wrapper_thunk: EmitParams + EmitOutput types present" {
     // Compile-time sanity: the types exist and have the
     // expected fields. Byte-sequence correctness per arch is
@@ -1208,6 +1221,29 @@ test "wrapper_thunk: emit returns UnsupportedOp for 0-result sig" {
     };
     const r = emit(testing.allocator, params);
     try testing.expectError(Error.UnsupportedOp, r);
+}
+
+test "wrapper_thunk: the aarch64 BL to the body takes a distance imm26 holds and is DisplacementOverflow one past it" {
+    const top: u32 = 4 << 25; // 128 MiB
+    const sig: FuncType = .{ .params = &.{}, .results = &.{} };
+    const cases = [_]struct { thunk: u32, body: u32, word: ?u32 }{
+        .{ .thunk = 0, .body = top - 4, .word = 0x95FFFFFF },
+        .{ .thunk = 0, .body = top, .word = null },
+        .{ .thunk = top, .body = 0, .word = 0x96000000 },
+        .{ .thunk = top + 4, .body = 0, .word = null },
+    };
+    for (cases) |c| {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(testing.allocator);
+        const r = emitBLAarch64(testing.allocator, &bytes, .{ .sig = sig, .body_offset = c.body, .thunk_offset = c.thunk }, 0);
+        if (c.word) |w| {
+            try r;
+            try testing.expectEqual(w, std.mem.readInt(u32, bytes.items[0..4], .little));
+        } else {
+            try testing.expectError(Error.DisplacementOverflow, r);
+            try testing.expectEqual(@as(usize, 0), bytes.items.len);
+        }
+    }
 }
 
 test "wrapper_thunk: emit aarch64 2-int register-class (i32, i64) (28 bytes)" {

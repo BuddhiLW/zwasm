@@ -170,6 +170,7 @@ pub fn jitTrapCode(code: u32) ?TrapKind {
         // (D-292) rather than absorbing traps the codegen never emitted.
         18 => .wasi_exit, // `wasi/jit_dispatch.zig` proc_exit
         19 => .binding_error, // `api/jit_host_bridge.zig` trapResult
+        20 => .out_of_memory, // #364 — GC alloc helper returned 0 (heap-cap / bad typeidx / unmaterialised substrate); both arches' GC-alloc emits
         else => null, // 0 unmarked / 1 generic — still-shared bounds kinds (D-293)
     };
 }
@@ -244,7 +245,7 @@ pub fn allocTrapWithMessage(alloc: std.mem.Allocator, store: ?*wasm_c_api.Store,
 /// always passes null, which silently cost every start-function trap its
 /// event until this split existed.
 pub fn reportTrap(store: ?*wasm_c_api.Store, inst_id: u64, kind: TrapKind, msg: []const u8) void {
-    hooks.emitTrap(engineOf(store), inst_id, @intCast(@intFromEnum(kind)), msg);
+    hooks.emitTrap(engineOf(store), inst_id, @intCast(@backingInt(kind)), msg);
 }
 
 /// Build the handle without reporting — for a caller that has already called
@@ -308,7 +309,7 @@ pub export fn wasm_trap_new(s: ?*wasm_c_api.Store, message: ?*const wasm_c_api.B
 /// Values = the `TrapKind` enum (documented in zwasm.h); -1 on null.
 pub export fn zwasm_trap_kind(t: ?*const Trap) callconv(.c) i32 {
     const trap = t orelse return -1;
-    return @intCast(@intFromEnum(trap.kind));
+    return @intCast(@backingInt(trap.kind));
 }
 
 /// `wasm_trap_delete(*Trap)` — free a Trap returned by any path
@@ -609,6 +610,10 @@ test "jitTrapCode: precise codes map to interp-parity kinds; generic bucket is n
     // bounds_fixups kinds (null_reference / cast_failure / array_oob; see D-293).
     try testing.expect(jitTrapCode(0) == null);
     try testing.expect(jitTrapCode(1) == null);
+    // #364 — a failed GC allocation on the JIT surfaces out_of_memory (code 20),
+    // the same kind the interp reaches through error.OutOfHeap.
+    try testing.expectEqual(TrapKind.out_of_memory, jitTrapCode(20).?);
+    try testing.expectEqual(TrapKind.out_of_memory, mapInterpTrap(error.OutOfHeap));
     // Precise codes reuse the interp message table — true parity.
     try testing.expectEqualStrings("indirect call type mismatch", trapMessageFor(jitTrapCode(3).?));
 }
@@ -660,5 +665,5 @@ fn engineOf(store: ?*wasm_c_api.Store) ?*runtime_engine.Engine {
 test "#216: hooks.fuel_trap_kind is TrapKind.out_of_fuel" {
     // The hook funnel is Zone 1 and spells the kind as a number; this is the
     // one place both names are visible, so it is where they are held together.
-    try testing.expectEqual(@as(i32, @intFromEnum(TrapKind.out_of_fuel)), hooks.fuel_trap_kind);
+    try testing.expectEqual(@as(i32, @backingInt(TrapKind.out_of_fuel)), hooks.fuel_trap_kind);
 }

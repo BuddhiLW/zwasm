@@ -54,8 +54,8 @@ pub fn boundsChecksMode() BoundsChecks {
 /// AOT-destined call sites stay greppable.
 /// #397 — a const expression's validity is judged once, by the shared
 /// validator (Wasm 3.0 §3.3.13.1); `runner_validate.zig` only evaluates.
-/// `.undeterminable` is the GC shapes that walker does not type: they are
-/// not rejected here, setup evaluates or declines them.
+/// `.undeterminable` is an expression holding more operands at once than
+/// that walker's stack: it is not rejected here, setup evaluates or declines it.
 fn checkConstExpr(expr: []const u8, want: zir.ValType, scope: validator_mod.ConstExprScope) Error!void {
     switch (validator_mod.validateConstExpr(expr, want, scope)) {
         .ok, .undeterminable => {},
@@ -565,6 +565,8 @@ pub fn compileWasm(allocator: Allocator, wasm_bytes: []const u8) Error!CompiledW
                     const off_vt = elemOffsetValType(imports_buf, empty_tables_buf, seg.tableidx);
                     try checkConstExpr(seg.offset_expr, off_vt, offset_scope_empty);
                 }
+                // §3.4.9 — each item, in any mode, at the segment's type.
+                for (seg.item_src) |item| try checkConstExpr(item, seg.elem_type, offset_scope_empty);
             }
         }
 
@@ -827,6 +829,8 @@ pub fn compileWasm(allocator: Allocator, wasm_bytes: []const u8) Error!CompiledW
                 const off_vt = elemOffsetValType(imports_buf, tables_buf, seg.tableidx);
                 try checkConstExpr(seg.offset_expr, off_vt, offset_scope);
             }
+            // §3.4.9 — each item, in any mode, at the segment's type.
+            for (seg.item_src) |item| try checkConstExpr(item, seg.elem_type, offset_scope);
         }
     }
     // §3.3.13.1 — a table's own init expr sees the imported globals only:
@@ -1339,7 +1343,9 @@ pub fn compileWasm(allocator: Allocator, wasm_bytes: []const u8) Error!CompiledW
     // out. Only exported funcs are host-invocable, so gate on the export set
     // to avoid emitting a thunk per internal function. `emit` still returns
     // UnsupportedOp for shapes it can't lower (FP, v128, >7 params); the
-    // linker skips those (NO_THUNK), so over-requesting here is harmless.
+    // linker skips those (NO_THUNK), so over-requesting here is harmless
+    // for a shape. A wrapper whose call cannot reach its body declines the
+    // module (DisplacementOverflow), requested by an entry or not.
     var exported_funcs: std.AutoHashMap(u32, void) = .init(allocator);
     defer exported_funcs.deinit();
     if (module.find(.@"export")) |es| {

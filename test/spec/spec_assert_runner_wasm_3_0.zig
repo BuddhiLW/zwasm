@@ -471,7 +471,7 @@ const JitFailLog = struct {
     fn record(self: *JitFailLog, proposal: []const u8, manifest: []const u8, func: []const u8) !void {
         // The manifest name is borrowed from a directory iterator whose
         // buffer is reused, so the key is copied rather than referenced.
-        const key = try std.fmt.allocPrint(self.gpa, "{s}/{s}/{s}", .{ proposal, manifest, func });
+        const key = try self.gpa.print("{s}/{s}/{s}", .{ proposal, manifest, func });
         errdefer self.gpa.free(key);
         try self.keys.append(self.gpa, key);
     }
@@ -528,32 +528,14 @@ const LvKnown = struct {
 /// Each row names its #400 line; the funcs are the `func[N]` of its stderr
 /// lines, taken one module per run. Re-take the table, do not edit it by
 /// hand.
-const lv_known_x86_64_sysv: []const LvKnown = &.{
-    // #400's dead-body `br_table` row (func 70, the one line of the seed's
-    // 25 that #398 left): `drop` after the `.end` of a dead body
-    // (`unreachable`, `br_table`, `end`), liveness depth 0 against the
-    // emit's 1.
-    .{ .key = "memory64/br_table/br_table.0.wasm", .count = 1 },
-    // #400 `br_on_cast` row, funcs 3–6; 5 and 6 fire as 3 and 4 do (equal
-    // depth, liveness one vreg above the emit). +2 on the seed: the `.end`
-    // after `return` in funcs 4 and 6.
-    .{ .key = "gc/br_on_cast/br_on_cast.0.wasm", .count = 15 },
-    // #400 `br_on_cast` row (func 1). +1: the `.end` after `unreachable`.
-    .{ .key = "gc/br_on_cast/br_on_cast.1.wasm", .count = 2 },
-    // #400 `br_on_cast_fail` row, funcs 2–6; 4–6 fire as 2 and 3 do. +7 on
-    // the seed: the `.end` after `return` in each of the five, and func 4's
-    // `i32.const` / `array.get_u`, which #398's first two commits brought in.
-    .{ .key = "gc/br_on_cast_fail/br_on_cast_fail.0.wasm", .count = 18 },
-    // #400 `br_on_cast_fail` row (funcs 1, 2). +2: the `.end` after
-    // `unreachable` in each.
-    .{ .key = "gc/br_on_cast_fail/br_on_cast_fail.1.wasm", .count = 4 },
-    // #400 `br_on_null` / `br_on_non_null` row (funcs 0, 1, 6) — the traced mechanism.
-    .{ .key = "function-references/br_on_non_null/br_on_non_null.0.wasm", .count = 3 },
-    // #400 `br_on_null` / `br_on_non_null` row (func 1).
-    .{ .key = "function-references/br_on_non_null/br_on_non_null.2.wasm", .count = 1 },
-    // #400 `br_on_null` / `br_on_non_null` row (func 1).
-    .{ .key = "function-references/br_on_null/br_on_null.2.wasm", .count = 1 },
-};
+///
+/// Re-taken 2026-11-09 with #400's `br_on_*` capture rows fixed: 2 lines
+/// over 2 modules, both the dead-body row. The `.end` lines the 2026-09-07
+/// rises added went with the capture rows.
+///
+/// Re-taken 2026-11-15 with #399 fixed (a frame that closes short gets fresh
+/// vregs on both sides): `0 enumerated, 0 unexpected, 0 stale`.
+const lv_known_x86_64_sysv: []const LvKnown = &.{};
 
 /// x86_64-windows — seeded 2026-09-05 by this lane's own first CI run
 /// (run 33939200603, job 101233144158; ADR-0226 D2), with the table empty:
@@ -569,16 +551,11 @@ const lv_known_x86_64_sysv: []const LvKnown = &.{
 /// (run 34200535507, job 101978122541) against the seed rows:
 /// `10 enumerated, 4 unexpected, 3 stale`, the same seven moves the SysV
 /// table made, to the same counts.
-const lv_known_x86_64_windows: []const LvKnown = &.{
-    .{ .key = "memory64/br_table/br_table.0.wasm", .count = 1 },
-    .{ .key = "gc/br_on_cast/br_on_cast.0.wasm", .count = 15 },
-    .{ .key = "gc/br_on_cast/br_on_cast.1.wasm", .count = 2 },
-    .{ .key = "gc/br_on_cast_fail/br_on_cast_fail.0.wasm", .count = 18 },
-    .{ .key = "gc/br_on_cast_fail/br_on_cast_fail.1.wasm", .count = 4 },
-    .{ .key = "function-references/br_on_non_null/br_on_non_null.0.wasm", .count = 3 },
-    .{ .key = "function-references/br_on_non_null/br_on_non_null.2.wasm", .count = 1 },
-    .{ .key = "function-references/br_on_null/br_on_null.2.wasm", .count = 1 },
-};
+///
+/// Emptied 2026-11-15 with #399 fixed, as the SysV table was re-taken: both
+/// rows were the liveness side's, which this leg shares. #751's run of the
+/// leg is the measurement.
+const lv_known_x86_64_windows: []const LvKnown = &.{};
 
 /// aarch64 (the macOS leg) — seeded 2026-09-05 by the same first CI run
 /// (job 101233144280), table empty: `0 enumerated, 10 unexpected, 0 stale`.
@@ -589,16 +566,11 @@ const lv_known_x86_64_windows: []const LvKnown = &.{
 /// Re-taken 2026-09-08 by the same run as the Win64 table (job
 /// 101978122561): `10 enumerated, 4 unexpected, 3 stale`, the same seven
 /// moves to the same counts — the third backend agreeing on #398's effect.
-const lv_known_aarch64: []const LvKnown = &.{
-    .{ .key = "memory64/br_table/br_table.0.wasm", .count = 1 },
-    .{ .key = "gc/br_on_cast/br_on_cast.0.wasm", .count = 15 },
-    .{ .key = "gc/br_on_cast/br_on_cast.1.wasm", .count = 2 },
-    .{ .key = "gc/br_on_cast_fail/br_on_cast_fail.0.wasm", .count = 18 },
-    .{ .key = "gc/br_on_cast_fail/br_on_cast_fail.1.wasm", .count = 4 },
-    .{ .key = "function-references/br_on_non_null/br_on_non_null.0.wasm", .count = 3 },
-    .{ .key = "function-references/br_on_non_null/br_on_non_null.2.wasm", .count = 1 },
-    .{ .key = "function-references/br_on_null/br_on_null.2.wasm", .count = 1 },
-};
+///
+/// Emptied 2026-11-15 with #399 fixed, as the SysV table was re-taken: both
+/// rows were the liveness side's, and the arm64 emit mints the same vregs as
+/// the x86_64 one. #751's run of the leg is the measurement.
+const lv_known_aarch64: []const LvKnown = &.{};
 
 comptime {
     // A duplicated key would be counted once by `countFor` and twice in
@@ -645,7 +617,7 @@ const LvLog = struct {
     fn record(self: *LvLog, proposal: []const u8, manifest: []const u8, module_path: []const u8, n: u32) !void {
         // The manifest name is borrowed from a directory iterator whose
         // buffer is reused, so the key is copied rather than referenced.
-        const key = try std.fmt.allocPrint(self.gpa, "{s}/{s}/{s}", .{ proposal, manifest, module_path });
+        const key = try self.gpa.print("{s}/{s}/{s}", .{ proposal, manifest, module_path });
         errdefer self.gpa.free(key);
         // A manifest that names the same module twice compiles it twice;
         // the row counts the module, so the second compile adds to it.
@@ -833,7 +805,7 @@ pub fn main(init: std.process.Init) !void {
             if (entry.kind != .directory) continue;
             if (std.mem.eql(u8, entry.name, "raw")) continue;
 
-            const manifest_path = try std.fmt.allocPrint(gpa, "{s}/manifest.txt", .{entry.name});
+            const manifest_path = try gpa.print("{s}/manifest.txt", .{entry.name});
             defer gpa.free(manifest_path);
 
             // ADR-0210 — the identity is invariant under "drop a whole
@@ -1074,7 +1046,7 @@ pub fn main(init: std.process.Init) !void {
                             if (inst_ptr.handle.runtime) |rt| {
                                 for (inst_ptr.handle.exports_storage) |exp| {
                                     if (exp.kind == .table) {
-                                        cur_linker.defineTable("spectest", "table", rt.tables[exp.idx]) catch {};
+                                        cur_linker.defineTableInstance("spectest", "table", &rt.tables[exp.idx]) catch {};
                                     }
                                 }
                             }
@@ -1369,7 +1341,7 @@ pub fn main(init: std.process.Init) !void {
                                     // imports + their elem writes share it.
                                     if (inst_rt) |rt| {
                                         if (exp.idx < rt.tables.len) {
-                                            cur_linker.defineTable(d.func_name, exp.name, rt.tables[exp.idx]) catch {};
+                                            cur_linker.defineTableInstance(d.func_name, exp.name, &rt.tables[exp.idx]) catch {};
                                         }
                                     }
                                 },

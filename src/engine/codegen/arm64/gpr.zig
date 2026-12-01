@@ -29,6 +29,7 @@ const inst_neon = @import("inst_neon.zig");
 const abi = @import("abi.zig");
 const regalloc = @import("../shared/regalloc.zig");
 const ctx_mod = @import("ctx.zig");
+const decline_note = @import("../shared/decline_note.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = ctx_mod.Error;
@@ -38,6 +39,23 @@ pub fn writeU32(allocator: Allocator, buf: *std.ArrayList(u8), word: u32) !void 
     var bytes: [4]u8 = undefined;
     std.mem.writeInt(u32, &bytes, word, .little);
     try buf.appendSlice(allocator, &bytes);
+}
+
+/// The word displacement from byte offset `from` to `to` for a field of type
+/// `T`, declining the function when the field cannot hold it. A guest sizes
+/// the code between the two, so the emit pass takes every displacement it
+/// computes from here.
+pub fn rel(comptime T: type, from: usize, to: usize) Error!T {
+    return inst.wordDisp(T, from, to) orelse {
+        decline_note.set(std.fmt.comptimePrint("imm{d}", .{@bitSizeOf(T)}), .{
+            .out_of_reach = .{
+                .distance = @max(from, to) - @min(from, to),
+                // The field reaches one word farther backward.
+                .reach = inst.reachBytes(T) + @as(u64, if (to < from) 4 else 0),
+            },
+        });
+        return Error.UnsupportedOp;
+    };
 }
 
 /// Largest frame byte-offset the imm12 LDR/STR forms encode (8-byte X scale ×
@@ -88,6 +106,21 @@ pub fn frameStrGpr(allocator: Allocator, buf: *std.ArrayList(u8), src: inst.Xn, 
         const w = if (is_w) inst.encStrImmW(src, scratch, 0) else inst.encStrImm(src, scratch, 0);
         try writeU32(allocator, buf, w);
     }
+}
+
+pub const BaseOff = struct { base: inst.Xn, off: u32 };
+
+/// Address `[base, #byte_off]` for a load/store whose immediate encodes at most
+/// `imm_cap`. Within it, emits nothing; past it, emits `ADD scratch, base,
+/// #(byte_off >> 12), LSL #12` and leaves `byte_off & 0xFFF` for the immediate.
+/// Unlike `frameAddrLarge` (D-289) the low bits stay in the load, so a caller
+/// reading `off` and `off + 8` needs one ADD (pass `imm_cap` less 8). `byte_off`
+/// must be < 2^24; `scratch` may equal `base`.
+pub fn baseOffLarge(allocator: Allocator, buf: *std.ArrayList(u8), base: inst.Xn, scratch: inst.Xn, byte_off: u32, imm_cap: u32) Error!BaseOff {
+    if (byte_off <= imm_cap) return .{ .base = base, .off = byte_off };
+    std.debug.assert(byte_off < (1 << 24));
+    try writeU32(allocator, buf, inst.encAddImm12Lsl12(scratch, base, @intCast(byte_off >> 12)));
+    return .{ .base = scratch, .off = byte_off & 0xFFF };
 }
 
 /// D-289: FP/v128 frame-access width — S (f32, imm12×4 cap 16380), D (f64,
@@ -400,13 +433,25 @@ pub fn qLoadSpilled(
     vreg: usize,
     stage_idx: u8,
 ) Error!inst.Vn {
+    return qLoadSpilledInto(allocator, buf, alloc, spill_base_off, vreg, abi.fp_spill_stage_vregs[stage_idx]);
+}
+
+/// `qLoadSpilled` with the register a spilled vreg loads into named by
+/// the caller, for an op with more v128 operands than there are stages.
+pub fn qLoadSpilledInto(
+    allocator: Allocator,
+    buf: *std.ArrayList(u8),
+    alloc: regalloc.Allocation,
+    spill_base_off: u32,
+    vreg: usize,
+    stage: inst.Vn,
+) Error!inst.Vn {
     return switch (alloc.slot(vreg, .fpr)) {
         .reg => |id| abi.fpSlotToReg(id) orelse blk: {
             dbg.print("codegen", "arm64/gpr: SlotOverflow qLoadSpilled.reg vreg={d} slot_id={d}\n", .{ vreg, id });
             break :blk Error.SlotOverflow;
         },
         .spill => |off| blk: {
-            const stage = abi.fp_spill_stage_vregs[stage_idx];
             const abs_off = spill_base_off + off;
             // Q-form imm12 scales by 16; max byte offset is 16*4095 = 65520.
             if (abs_off > 65520 or (abs_off & 0xF) != 0) {
@@ -467,6 +512,30 @@ pub fn qStoreSpilled(
 // ============================================================
 
 const testing = std.testing;
+
+test "rel: a distance its field holds is returned, one past it declines with the field, distance and reach" {
+    decline_note.clear();
+    defer decline_note.clear();
+    const reach = inst.reachBytes(i19);
+
+    try testing.expectEqual(@as(i19, std.math.maxInt(i19)), try rel(i19, 8, 8 + reach));
+    try testing.expectEqual(@as(?decline_note.Note, null), decline_note.take());
+
+    try testing.expectError(Error.UnsupportedOp, rel(i19, 8, 8 + reach + 4));
+    const fwd = decline_note.take().?;
+    try testing.expectEqualStrings("imm19", fwd.op);
+    try testing.expectEqual(reach + 4, fwd.reason.out_of_reach.distance);
+    try testing.expectEqual(reach, fwd.reason.out_of_reach.reach);
+
+    // Backward, on the unconditional branch's field.
+    const reach26 = inst.reachBytes(i26);
+    try testing.expectEqual(@as(i26, std.math.minInt(i26)), try rel(i26, reach26 + 4, 0));
+    try testing.expectError(Error.UnsupportedOp, rel(i26, reach26 + 8, 0));
+    const back = decline_note.take().?;
+    try testing.expectEqualStrings("imm26", back.op);
+    try testing.expectEqual(reach26 + 8, back.reason.out_of_reach.distance);
+    try testing.expectEqual(reach26 + 4, back.reason.out_of_reach.reach);
+}
 
 test "fpLoadSpilled: vreg in V-reg returns it directly without emitting bytes" {
     const slots = [_]u16{0};
@@ -606,4 +675,33 @@ test "qStoreSpilled: spilled vreg emits STR Q stage to SP-relative offset" {
     try testing.expectEqual(@as(usize, 4), buf.items.len);
     const word = std.mem.readInt(u32, buf.items[0..4], .little);
     try testing.expectEqual(inst_neon.encStrQImm(29, 31, 112), word);
+}
+
+test "baseOffLarge: within the cap emits nothing and keeps the base" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    const r = try baseOffLarge(testing.allocator, &buf, 10, 9, 2047 * 16, max_frame_imm_off - 8);
+    try testing.expectEqual(@as(inst.Xn, 10), r.base);
+    try testing.expectEqual(@as(u32, 2047 * 16), r.off);
+    try testing.expectEqual(@as(usize, 0), buf.items.len);
+}
+
+test "baseOffLarge: past the cap emits ADD ..., LSL #12 and keeps the low bits" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    // memory.init 4097: seg descriptor at 4097 * 16 = 0x10010.
+    const r = try baseOffLarge(testing.allocator, &buf, 10, 9, 4097 * 16, max_frame_imm_off - 8);
+    try testing.expectEqual(@as(inst.Xn, 9), r.base);
+    try testing.expectEqual(@as(u32, 0x10), r.off);
+    try testing.expectEqual(inst.encAddImm12Lsl12(9, 10, 0x10), std.mem.readInt(u32, buf.items[0..4], .little));
+    try testing.expectEqual(@as(usize, 4), buf.items.len);
+}
+
+test "baseOffLarge: scratch may equal base (drop sites rewrite X16)" {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    const r = try baseOffLarge(testing.allocator, &buf, 16, 16, 4096, 4095);
+    try testing.expectEqual(@as(inst.Xn, 16), r.base);
+    try testing.expectEqual(@as(u32, 0), r.off);
+    try testing.expectEqual(@as(u32, 0x91400610), std.mem.readInt(u32, buf.items[0..4], .little)); // ADD X16, X16, #1, LSL #12
 }

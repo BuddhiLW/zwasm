@@ -64,7 +64,8 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
     // didn't pop). merge_mov sees k+1 values including ref + writes
     // MOVs into label-expected positions. Then unconditional B → label
     // fixup.
-    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx);
+    // The condition was tested above; nothing but the flags is read after.
+    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
     const b_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
     try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = b_at, .kind = .b_uncond });
@@ -72,7 +73,7 @@ pub fn emit(ctx: *ctx_mod.EmitCtx, ins: *const zir.ZirInstr) ctx_mod.Error!void 
     // Patch B.EQ skip disp to current buf end (skip target = where
     // null-path execution lands).
     const skip_byte: u32 = @intCast(ctx.buf.items.len);
-    const beq_disp_words: i19 = @intCast(@divExact(@as(i32, @intCast(skip_byte)) - @as(i32, @intCast(beq_at)), 4));
+    const beq_disp_words = try gpr.rel(i19, beq_at, skip_byte);
     std.mem.writeInt(u32, ctx.buf.items[beq_at..][0..4], inst.encBCond(.eq, beq_disp_words), .little);
 
     // Fall-through (null) state: ref is consumed. Pop the peeked

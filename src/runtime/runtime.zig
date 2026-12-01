@@ -375,7 +375,8 @@ pub const Runtime = struct {
     /// `stack_limit.interpStackLimitForCurrentThread` — never on the
     /// Runtime, because an embedder may call one instance from several
     /// threads and each has its own stack. `0` disables the check and
-    /// leaves `max_frame_depth` as the only guard.
+    /// leaves `max_frame_depth` as the only guard. Upstream records the
+    /// first-caller-thread limit as a known limitation (#695).
     native_stack_limit: ?usize = null,
 
     /// ADR-0179 #3a: cooperative interruption flag, host-owned (lives on the
@@ -632,7 +633,7 @@ pub const Runtime = struct {
         std.debug.assert(frame.label_len == 0);
         if (self.frame_len >= self.max_frame_depth) return Trap.CallStackExhausted;
         if (self.frame_len >= frame_chunk_len) try self.growFrameChunks();
-        comptime std.debug.assert(@typeInfo(Frame).@"struct".fields.len == 9); // a new field is copied below
+        comptime std.debug.assert(@typeInfo(Frame).@"struct".field_names.len == 9); // a new field is copied below
         const slot = self.frameAt(self.frame_len);
         slot.sig = frame.sig;
         slot.locals = frame.locals;

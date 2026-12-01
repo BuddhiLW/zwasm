@@ -28,6 +28,7 @@ const Caller = @import("../zwasm/caller.zig").Caller;
 
 const Allocator = std.mem.Allocator;
 const Instance = @import("../zwasm/instance.zig").Instance;
+const Trap = @import("../runtime/trap.zig").Trap;
 const Value = @import("../zwasm.zig").Value;
 const rt_value = @import("../runtime/value.zig");
 
@@ -84,7 +85,14 @@ pub const PendingClientSend = struct {
     granted: bool,
     body: std.ArrayList(u8) = .empty,
     body_shared: ?u32 = null,
+    /// What the guest wrote to the request's trailers future, once taken:
+    /// `some` = a fields rep the host now owns, `err` = the error-code ordinal.
+    trailers: RequestTrailers = .none,
 };
+pub const RequestTrailers = union(enum) { none, some: u32, err: u8 };
+/// A consumed guest-made request's or response's `sent` future, resolved with
+/// the value the guest writes to the `res` future it passed to `consume-body`.
+pub const SentLink = struct { res: u32, sent_readable: u32, sent_writable: u32 };
 
 pub const WasiP2Ctx = struct {
     host: *wasi_host.Host,
@@ -205,17 +213,24 @@ pub const WasiP2Ctx = struct {
     udp_sockets: std.ArrayList(p2sock.UdpSocket) = .empty,
     /// `wasi:http/types` `fields` resources (ADR-0205 phase D; both generations);
     /// a HTTP_FIELDS_RT handle's rep indexes this list. Dropped entries are
-    /// deinit'ed in place (slot stays; reps are never reused).
+    /// deinit'ed in place. A slot is reused only once `sweepHttpTables` found
+    /// nothing reaching it; the `addHttp*` helpers are the only way in.
     http_fields: std.ArrayList(p3http.HttpFields) = .empty,
     http_requests: std.ArrayList(p3http.HttpRequest) = .empty,
     http_responses: std.ArrayList(p3http.HttpResponse) = .empty,
     http_reqopts: std.ArrayList(p3http.HttpRequestOptions) = .empty,
+    http_free: HttpFreeSlots = .{},
     /// The 0.2-only halves of the client exchange (bodies, futures).
     http2: p2http.State = .{},
     /// Host-resolved trailers futures (keyed by READABLE handle): a guest
-    /// read completes immediately with `ok(none)` — the shape a
-    /// harness-built request's `consume-body` hands out (ADR-0205 D-3).
-    host_trailer_ok_futures: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    /// read completes immediately with `ok(none)`, or `ok(some)` of the
+    /// fields rep a response received (ADR-0205 D-3). The rep is the map's
+    /// until the read mints a handle for it.
+    host_trailer_ok_futures: std.AutoHashMapUnmanaged(u32, ?u32) = .empty,
+    /// Resolved `sent` futures no read has taken yet (keyed by READABLE
+    /// handle): null = ok, else the wasi:http error-code ordinal. A guest
+    /// read completes immediately (`writeHttpUnitResult`).
+    host_sent_futures: std.AutoHashMapUnmanaged(u32, ?u8) = .empty,
     /// Harness-supplied request-body bytes (keyed by the stream's SHARED
     /// id): a guest read drains from the buffer, then observes DROPPED.
     host_body_bytes: std.AutoHashMapUnmanaged(u32, HostBodyBytes) = .empty,
@@ -226,6 +241,7 @@ pub const WasiP2Ctx = struct {
     /// Parked `client.send` calls awaiting their request body (ADR-0205
     /// D-5); resolved by `pollPendingClientSends`.
     pending_client_sends: std.ArrayList(*PendingClientSend) = .empty,
+    sent_links: std.ArrayList(SentLink) = .empty,
     host_accept_streams: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     host_tcp_rx: std.AutoHashMapUnmanaged(u32, u32) = .empty,
     host_tcp_tx: std.AutoHashMapUnmanaged(u32, TcpTxRole) = .empty,
@@ -361,6 +377,7 @@ pub const WasiP2Ctx = struct {
         udp_receive_complete: *const fn (*WasiP2Ctx, u32, u32) WasiP2Error!void,
         fail_file_stream: *const fn (*WasiP2Ctx, *async_mod.StreamFutureEnd, *FileStreamRole, wasi_p1.Errno) WasiP2Error!u32,
         resolve_send_future: *const fn (*WasiP2Ctx, u32, ?u8) WasiP2Error!void,
+        resolve_http_sent: *const fn (*WasiP2Ctx, u32, *u32, ?u8) WasiP2Error!void,
         sock_err_code: *const fn (anyerror) u8,
         dir_stream_read: *const fn (*WasiP2Ctx, u32, *async_mod.StreamFutureEnd, u32, u32) WasiP2Error!u32,
     };
@@ -402,8 +419,10 @@ pub const WasiP2Ctx = struct {
         self.http_requests.deinit(self.alloc);
         self.http_responses.deinit(self.alloc);
         self.http_reqopts.deinit(self.alloc);
+        self.http_free.deinit(self.alloc);
         self.http2.deinit(self.alloc);
         self.host_trailer_ok_futures.deinit(self.alloc);
+        self.host_sent_futures.deinit(self.alloc);
         var body_it = self.host_body_bytes.iterator();
         while (body_it.next()) |e| self.alloc.free(e.value_ptr.data);
         self.host_body_bytes.deinit(self.alloc);
@@ -413,6 +432,7 @@ pub const WasiP2Ctx = struct {
             self.alloc.destroy(pcs);
         }
         self.pending_client_sends.deinit(self.alloc);
+        self.sent_links.deinit(self.alloc);
         self.host_accept_streams.deinit(self.alloc);
         self.host_tcp_rx.deinit(self.alloc);
         self.host_tcp_tx.deinit(self.alloc);
@@ -453,7 +473,7 @@ pub const WasiP2Ctx = struct {
             .{ self.realloc_instance orelse return WasiP2Error.NoRealloc, self.realloc_name };
         var args = [_]Value{ .{ .i32 = 0 }, .{ .i32 = 0 }, .{ .i32 = @bitCast(alignment) }, .{ .i32 = @bitCast(size) } };
         var res = [_]Value{.{ .i32 = 0 }};
-        inst.invoke(name, &args, &res) catch return WasiP2Error.ReallocFailed;
+        inst.invoke(name, &args, &res) catch |e| return guestCallbackError(e, WasiP2Error.ReallocFailed);
         const ptr: u32 = @bitCast(res[0].i32);
         if (ptr == 0 and size != 0) return WasiP2Error.ReallocFailed;
         return ptr;
@@ -469,6 +489,19 @@ pub const WasiP2Ctx = struct {
     }
 
     /// The guest linear memory the lowered funcs operate on (`mem_instance`).
+    pub fn addHttpFields(self: *WasiP2Ctx, v: p3http.HttpFields) Allocator.Error!u32 {
+        return addSlot(p3http.HttpFields, self.alloc, &self.http_fields, &self.http_free.fields, v);
+    }
+    pub fn addHttpRequest(self: *WasiP2Ctx, v: p3http.HttpRequest) Allocator.Error!u32 {
+        return addSlot(p3http.HttpRequest, self.alloc, &self.http_requests, &self.http_free.requests, v);
+    }
+    pub fn addHttpResponse(self: *WasiP2Ctx, v: p3http.HttpResponse) Allocator.Error!u32 {
+        return addSlot(p3http.HttpResponse, self.alloc, &self.http_responses, &self.http_free.responses, v);
+    }
+    pub fn addHttpReqopts(self: *WasiP2Ctx, v: p3http.HttpRequestOptions) Allocator.Error!u32 {
+        return addSlot(p3http.HttpRequestOptions, self.alloc, &self.http_reqopts, &self.http_free.reqopts, v);
+    }
+
     pub fn memory(self: *WasiP2Ctx) WasiP2Error!Memory {
         const inst = self.mem_instance orelse return WasiP2Error.NoMemory;
         const rt = inst.handle.runtime orelse return WasiP2Error.NoMemory;
@@ -627,7 +660,18 @@ pub fn ctxMemory(caller: *Caller) WasiP2Error!Memory {
 }
 
 pub const WasiP2Error = error{ NoMemory, WriteFailed, ReadFailed, NoRealloc, ReallocFailed, ProcExit, OutOfMemory, NoHostIo, Unreachable, UnsupportedAsyncBuiltin } ||
-    resource_table.Error || Memory.Error || async_mod.Error;
+    resource_table.Error || Memory.Error || async_mod.Error || Trap;
+
+/// The error a guest callback the host invoked (`cabi_realloc`, a resource
+/// destructor) unwinds with (#550). A trap the guest raised, or its exit, keeps
+/// its name; a binding name means the export the host looked up is missing or
+/// mis-typed, a host-side failure, so it becomes `fallback`.
+fn guestCallbackError(e: Instance.InvokeError, fallback: WasiP2Error) WasiP2Error {
+    return switch (e) {
+        error.ExportNotFound, error.NotAFunc, error.ArgArityMismatch, error.ResultArityMismatch, error.UnsupportedEngineSignature => fallback,
+        else => |trap| trap,
+    };
+}
 
 pub const Memory = @import("../zwasm/memory.zig").Memory;
 
@@ -662,9 +706,155 @@ pub fn ctxHttpFieldsSelf(ctx: *WasiP2Ctx, self: u32) WasiP2Error!*p3http.HttpFie
     return ctxHttpFields(ctx, rep);
 }
 
+/// Free slots of the four http tables, which index by rep.
+pub const HttpFreeSlots = struct {
+    fields: std.ArrayList(u32) = .empty,
+    requests: std.ArrayList(u32) = .empty,
+    responses: std.ArrayList(u32) = .empty,
+    reqopts: std.ArrayList(u32) = .empty,
+
+    fn deinit(self: *HttpFreeSlots, alloc: Allocator) void {
+        self.fields.deinit(alloc);
+        self.requests.deinit(alloc);
+        self.responses.deinit(alloc);
+        self.reqopts.deinit(alloc);
+    }
+};
+
+/// The rep a freed 0.2 side entry names.
+pub const no_rep: u32 = std.math.maxInt(u32);
+
+/// Take a slot `sweepHttpTables` freed, or grow `list`.
+pub fn addSlot(comptime T: type, alloc: Allocator, list: *std.ArrayList(T), free: *std.ArrayList(u32), v: T) Allocator.Error!u32 {
+    if (free.pop()) |i| {
+        list.items[i] = v;
+        return i;
+    }
+    const i: u32 = @intCast(list.items.len);
+    try list.append(alloc, v);
+    return i;
+}
+
+/// Free every slot of the http tables, the 0.2 side tables included, that no
+/// live handle, pending `client.send`, or live entry reaches, for the add
+/// helpers to reuse. A 0.2 body lives as long as its request or response does
+/// (`send` and `consume` find it by that rep). A freed side entry names
+/// `no_rep`, so a lookup by rep cannot hit it. Run only while no guest code
+/// runs (`serviceHandle` calls it between requests).
+pub fn sweepHttpTables(ctx: *WasiP2Ctx) Allocator.Error!void {
+    const a = ctx.alloc;
+    const st = &ctx.http2;
+    var fields = try liveSet(a, ctx.http_fields.items.len, ctx.http_free.fields.items);
+    defer fields.deinit(a);
+    var requests = try liveSet(a, ctx.http_requests.items.len, ctx.http_free.requests.items);
+    defer requests.deinit(a);
+    var responses = try liveSet(a, ctx.http_responses.items.len, ctx.http_free.responses.items);
+    defer responses.deinit(a);
+    var reqopts = try liveSet(a, ctx.http_reqopts.items.len, ctx.http_free.reqopts.items);
+    defer reqopts.deinit(a);
+    var out_bodies = try liveSet(a, st.out_bodies.items.len, st.free.out_bodies.items);
+    defer out_bodies.deinit(a);
+    var futures = try liveSet(a, st.futures.items.len, st.free.futures.items);
+    defer futures.deinit(a);
+    var in_bodies = try liveSet(a, st.in_bodies.items.len, st.free.in_bodies.items);
+    defer in_bodies.deinit(a);
+    var trailers = try liveSet(a, st.trailers.items.len, st.free.trailers.items);
+    defer trailers.deinit(a);
+
+    for (ctx.resources.slots.items) |slot| {
+        const h = slot orelse continue;
+        switch (h.rt) {
+            WasiP2Ctx.HTTP_FIELDS_RT, WasiP2Ctx.HTTP_FIELDS_VIEW_RT => mark(&fields, h.rep),
+            WasiP2Ctx.HTTP_REQUEST_RT => mark(&requests, h.rep),
+            WasiP2Ctx.HTTP_RESPONSE_RT => mark(&responses, h.rep),
+            WasiP2Ctx.HTTP_REQOPTS_RT, WasiP2Ctx.HTTP_REQOPTS_VIEW_RT => mark(&reqopts, h.rep),
+            WasiP2Ctx.HTTP2_OUTGOING_BODY_RT, WasiP2Ctx.HTTP_BODY_OUT_RT => if (h.rep < st.out_bodies.items.len) {
+                mark(&out_bodies, h.rep);
+                mark(&requests, st.out_bodies.items[h.rep].req_rep);
+            },
+            WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT => if (h.rep < st.futures.items.len) {
+                mark(&futures, h.rep);
+                mark(&requests, st.futures.items[h.rep].req_rep);
+            },
+            WasiP2Ctx.HTTP2_INCOMING_BODY_RT, WasiP2Ctx.HTTP_BODY_IN_RT => if (h.rep < st.in_bodies.items.len) {
+                mark(&in_bodies, h.rep);
+                mark(&responses, st.in_bodies.items[h.rep].resp_rep);
+            },
+            WasiP2Ctx.HTTP2_FUTURE_TRAILERS_RT => mark(&trailers, h.rep),
+            else => {},
+        }
+    }
+    for (ctx.pending_client_sends.items) |pcs| {
+        mark(&requests, pcs.req_rep);
+        switch (pcs.trailers) {
+            .some => |rep| mark(&fields, rep),
+            .none, .err => {},
+        }
+    }
+    // A freed slot is reset below, so these read no stale rep.
+    for (ctx.http_requests.items, 0..) |r, i| if (requests.isSet(i)) {
+        mark(&fields, r.headers_rep);
+        if (r.options_rep) |o| mark(&reqopts, o);
+    };
+    for (ctx.http_responses.items, 0..) |r, i| if (responses.isSet(i)) {
+        mark(&fields, r.headers_rep);
+        if (r.trailers_rep) |t| mark(&fields, t);
+    };
+    var trailer_it = ctx.host_trailer_ok_futures.valueIterator();
+    while (trailer_it.next()) |v| if (v.*) |t| mark(&fields, t);
+    for (st.out_bodies.items, 0..) |b, i| if (b.req_rep < requests.bit_length and requests.isSet(b.req_rep)) out_bodies.set(i);
+    for (st.in_bodies.items, 0..) |b, i| if (b.resp_rep < responses.bit_length and responses.isSet(b.resp_rep)) in_bodies.set(i);
+
+    for (ctx.http_fields.items, 0..) |*f, i| if (!fields.isSet(i)) {
+        f.deinit(a);
+        try ctx.http_free.fields.append(a, @intCast(i));
+    };
+    for (ctx.http_requests.items, 0..) |*r, i| if (!requests.isSet(i)) {
+        r.deinit(a);
+        r.* = .{ .headers_rep = no_rep };
+        try ctx.http_free.requests.append(a, @intCast(i));
+    };
+    for (ctx.http_responses.items, 0..) |*r, i| if (!responses.isSet(i)) {
+        r.* = .{ .headers_rep = no_rep };
+        try ctx.http_free.responses.append(a, @intCast(i));
+    };
+    for (ctx.http_reqopts.items, 0..) |*o, i| if (!reqopts.isSet(i)) {
+        o.* = .{};
+        try ctx.http_free.reqopts.append(a, @intCast(i));
+    };
+    for (st.out_bodies.items, 0..) |*b, i| if (!out_bodies.isSet(i)) {
+        b.bytes.deinit(a);
+        b.* = .{ .req_rep = no_rep };
+        try st.free.out_bodies.append(a, @intCast(i));
+    };
+    for (st.futures.items, 0..) |*f, i| if (!futures.isSet(i)) {
+        f.* = .{ .req_rep = no_rep };
+        try st.free.futures.append(a, @intCast(i));
+    };
+    for (st.in_bodies.items, 0..) |*b, i| if (!in_bodies.isSet(i)) {
+        a.free(b.bytes);
+        b.* = .{ .resp_rep = no_rep, .bytes = &.{} };
+        try st.free.in_bodies.append(a, @intCast(i));
+    };
+    for (st.trailers.items, 0..) |*t, i| if (!trailers.isSet(i)) {
+        t.* = false;
+        try st.free.trailers.append(a, @intCast(i));
+    };
+}
+
+/// A slot already free counts as live, so it is not freed again.
+fn liveSet(a: Allocator, len: usize, free: []const u32) Allocator.Error!std.bit_set.Dynamic {
+    var set = try std.bit_set.Dynamic.initEmpty(a, len);
+    for (free) |i| set.set(i);
+    return set;
+}
+
+fn mark(set: *std.bit_set.Dynamic, rep: u32) void {
+    if (rep < set.bit_length) set.set(rep);
+}
+
 pub fn ctxMintHttpFields(ctx: *WasiP2Ctx, fields: p3http.HttpFields) WasiP2Error!u32 {
-    const idx: u32 = @intCast(ctx.http_fields.items.len);
-    ctx.http_fields.append(ctx.alloc, fields) catch return WasiP2Error.OutOfMemory;
+    const idx = ctx.addHttpFields(fields) catch return WasiP2Error.OutOfMemory;
     return ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_RT, idx);
 }
 
@@ -674,14 +864,38 @@ pub fn ctxHttpRequest(ctx: *WasiP2Ctx, rep: u32) WasiP2Error!*p3http.HttpRequest
 }
 
 /// A completed `httpExchange`. `headers_rep` indexes an immutable entry in
-/// `http_fields`; `body` is the caller's to own.
-pub const HttpExchange = struct { status: u16, headers_rep: u32, body: []u8 };
+/// `http_fields`; `body` and `trailers` (the raw trailer section, null when
+/// it has no field) are the caller's to own.
+pub const HttpExchange = struct { status: u16, headers_rep: u32, body: []u8, trailers: ?[]u8 };
+
+/// Whether `httpExchange` may send `req`. The client speaks `http` only, so
+/// a request whose scheme is unset or anything else is not sent.
+pub fn httpSendable(req: *const p3http.HttpRequest) bool {
+    return if (req.scheme) |sc| sc == .http else false;
+}
+
+/// Whether the head `receiveHead` refused as invalid named a content coding
+/// std does not know: std folds that parse error into `HttpHeadersInvalid`,
+/// so the head is parsed again. The client is fresh per exchange, so the
+/// connection's bytes up to the read position are that head (after a `100`,
+/// they parse as the `100`, and the answer is false).
+fn unknownContentCoding(hreq: *const std.http.Client.Request) bool {
+    const in = hreq.reader.in;
+    _ = std.http.Client.Response.Head.parse(in.buffer[0..in.seek]) catch |e| return e == error.HttpContentEncodingUnsupported;
+    return false;
+}
 
 /// The blocking HTTP exchange both `wasi:http` generations send through:
 /// `std.http.Client` over `http://` + the request's authority and path.
-/// `error.HttpFailed` is every failure the guest sees as `internal-error`;
-/// the network grant is the caller's to check.
-pub fn httpExchange(ctx: *WasiP2Ctx, req: *const p3http.HttpRequest, body: []u8) (WasiP2Error || error{HttpFailed})!HttpExchange {
+/// The caller checks the network grant and `httpSendable` and maps each
+/// refusal to its own `error-code`; a request `httpSendable` refuses fails
+/// here too, before a connection opens. `error.HttpResponseContentCoding` is
+/// a response whose `content-encoding` std's parser does not know, and
+/// `error.HttpFailed` every other failure, which the guest sees as
+/// `internal-error`. `trailers` sends the body chunked with that trailer
+/// section.
+pub fn httpExchange(ctx: *WasiP2Ctx, req: *const p3http.HttpRequest, body: []u8, trailers: ?*const p3http.HttpFields) (WasiP2Error || error{ HttpFailed, HttpResponseContentCoding })!HttpExchange {
+    if (!httpSendable(req)) return error.HttpFailed;
     const io = try ctxIo(ctx);
     const authority = req.authority orelse return error.HttpFailed;
     const path = req.path_with_query orelse "/";
@@ -709,31 +923,62 @@ pub fn httpExchange(ctx: *WasiP2Ctx, req: *const p3http.HttpRequest, body: []u8)
             extra.append(ctx.alloc, .{ .name = p.name, .value = p.value }) catch return WasiP2Error.OutOfMemory;
         }
     }
+    var trailer_list: std.ArrayList(std.http.Header) = .empty;
+    defer trailer_list.deinit(ctx.alloc);
+    if (trailers) |t| for (t.entries.items) |p| {
+        trailer_list.append(ctx.alloc, .{ .name = p.name, .value = p.value }) catch return WasiP2Error.OutOfMemory;
+    };
     // std writes a body only for POST / PUT / PATCH / QUERY (and asserts so);
-    // another method's body follows a bodiless head that states its length.
-    const raw_body = !method.requestHasBody() and body.len != 0;
+    // another method's body follows a bodiless head that states its framing.
+    const raw_body = !method.requestHasBody() and (body.len != 0 or trailers != null);
     const len_str = ctx.alloc.print("{d}", .{body.len}) catch return WasiP2Error.OutOfMemory;
     defer ctx.alloc.free(len_str);
-    if (raw_body) extra.append(ctx.alloc, .{ .name = "content-length", .value = len_str }) catch return WasiP2Error.OutOfMemory;
+    if (raw_body) extra.append(ctx.alloc, if (trailers != null)
+        .{ .name = "transfer-encoding", .value = "chunked" }
+    else
+        .{ .name = "content-length", .value = len_str }) catch return WasiP2Error.OutOfMemory;
     var client: std.http.Client = .{ .allocator = ctx.alloc, .io = io };
     defer client.deinit();
-    var hreq = client.request(method, uri, .{ .extra_headers = extra.items }) catch return error.HttpFailed;
+    var hreq = client.request(method, uri, .{
+        .headers = .{ .user_agent = .omit, .connection = .omit, .accept_encoding = .omit },
+        .extra_headers = extra.items,
+        .redirect_behavior = .unhandled,
+    }) catch return error.HttpFailed;
     defer hreq.deinit();
     if (method.requestHasBody()) {
-        hreq.sendBodyComplete(body) catch return error.HttpFailed;
+        if (trailers != null) {
+            hreq.transfer_encoding = .chunked;
+            // No buffer: each write drains as its own chunk, so nothing is
+            // left unflushed when `endChunked` writes the last chunk.
+            var bw = hreq.sendBodyUnflushed(&.{}) catch return error.HttpFailed;
+            bw.writer.writeAll(body) catch return error.HttpFailed;
+            bw.endChunked(.{ .trailers = trailer_list.items }) catch return error.HttpFailed;
+        } else hreq.sendBodyComplete(body) catch return error.HttpFailed;
     } else if (raw_body) {
         hreq.sendBodilessUnflushed() catch return error.HttpFailed;
-        const conn = hreq.connection.?;
-        conn.writer().writeAll(body) catch return error.HttpFailed;
-        conn.flush() catch return error.HttpFailed;
+        const w = hreq.connection.?.writer();
+        if (trailers == null) {
+            w.writeAll(body) catch return error.HttpFailed;
+        } else {
+            if (body.len != 0) w.print("{x}\r\n{s}\r\n", .{ body.len, body }) catch return error.HttpFailed;
+            w.writeAll("0\r\n") catch return error.HttpFailed;
+            for (trailer_list.items) |t| w.print("{s}: {s}\r\n", .{ t.name, t.value }) catch return error.HttpFailed;
+            w.writeAll("\r\n") catch return error.HttpFailed;
+        }
+        hreq.connection.?.flush() catch return error.HttpFailed;
     } else {
         hreq.sendBodiless() catch return error.HttpFailed;
     }
-    var redirect_buf: [2048]u8 = undefined;
-    var hresp = hreq.receiveHead(&redirect_buf) catch return error.HttpFailed;
+    // The body reaches the guest undecoded, so no coding std knows is refused.
+    hreq.accept_encoding = @splat(true);
+    var hresp = hreq.receiveHead(&.{}) catch |e| {
+        // Past a head that failed, the body's framing is unset: `deinit`
+        // would drain to the peer's EOF, so the connection is closed instead.
+        if (hreq.connection) |c| c.closing = true;
+        return if (e == error.HttpHeadersInvalid and unknownContentCoding(&hreq)) error.HttpResponseContentCoding else error.HttpFailed;
+    };
 
-    const fields_idx: u32 = @intCast(ctx.http_fields.items.len);
-    ctx.http_fields.append(ctx.alloc, .{}) catch return WasiP2Error.OutOfMemory;
+    const fields_idx = ctx.addHttpFields(.{}) catch return WasiP2Error.OutOfMemory;
     var hit = hresp.head.iterateHeaders();
     while (hit.next()) |hd| {
         ctx.http_fields.items[fields_idx].appendChecked(ctx.alloc, hd.name, hd.value) catch continue;
@@ -752,8 +997,13 @@ pub fn httpExchange(ctx: *WasiP2Ctx, req: *const p3http.HttpRequest, body: []u8)
         resp_body.appendSlice(ctx.alloc, chunk) catch return WasiP2Error.OutOfMemory;
         rdr.toss(chunk.len);
     }
+    // A chunked body's trailer section, through its blank line; it points
+    // into the connection's buffer, so it is copied before `hreq` goes.
+    const raw_trailers = hreq.reader.trailers;
+    const resp_trailers = if (raw_trailers.len > 2) ctx.alloc.dupe(u8, raw_trailers) catch return WasiP2Error.OutOfMemory else null;
+    errdefer if (resp_trailers) |t| ctx.alloc.free(t);
     const owned = resp_body.toOwnedSlice(ctx.alloc) catch return WasiP2Error.OutOfMemory;
-    return .{ .status = @backingInt(hresp.head.status), .headers_rep = fields_idx, .body = owned };
+    return .{ .status = @backingInt(hresp.head.status), .headers_rep = fields_idx, .body = owned, .trailers = resp_trailers };
 }
 
 /// `wasi_fd.readStdin` with its errors in this layer's set.
@@ -963,7 +1213,7 @@ pub fn p2GuestResourceDrop(caller: *Caller, handle: u32) WasiP2Error!void {
         for (rbc.ctx.guest_dtors.items) |gd| {
             if (gd.type_index != rbc.type_index) continue;
             var args = [_]Value{.{ .i32 = @bitCast(rep_val) }};
-            gd.inst.invoke(gd.name, &args, &.{}) catch return WasiP2Error.WriteFailed;
+            gd.inst.invoke(gd.name, &args, &.{}) catch |e| return guestCallbackError(e, WasiP2Error.WriteFailed);
             break;
         }
     }
@@ -1251,16 +1501,21 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
     // by write/read-via-stream. A host stream peer always succeeds → a guest
     // `future.read` COMPLETES with the `ok` discriminant (0, 1 byte) — no
     // rendezvous, no general typed marshalling.
-    // Harness-resolved trailers future (ADR-0205 D-3): completes with
-    // `ok(none)` — result disc @0 AND the option disc must both be
-    // written (a bare ok byte leaves the option disc as garbage). The
-    // payload offset is 8: `error-code` carries u64 cases (align 8).
-    if (abc.ctx.host_trailer_ok_futures.contains(handle)) {
+    // Host-resolved trailers future (ADR-0205 D-3): completes with
+    // `ok(none)` or `ok(some(own<fields>))` — result disc @0 AND the option
+    // disc must both be written (a bare ok byte leaves the option disc as
+    // garbage). The payload offset is 8: `error-code` carries u64 cases
+    // (align 8); the handle follows the option disc at its i32 alignment, @12.
+    if (abc.ctx.host_trailer_ok_futures.fetchRemove(handle)) |kv| {
         const mem = try abc.ctx.memory();
         const buf = try mem.sliceAt(ptr, 9);
         buf[0] = 0;
-        buf[8] = 0;
-        _ = abc.ctx.host_trailer_ok_futures.remove(handle);
+        buf[8] = @intFromBool(kv.value != null);
+        if (kv.value) |rep| try mem.write(ptr + 12, try abc.ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_RT, rep));
+        return (async_mod.ReturnCode{ .completed = 0 }).encode();
+    }
+    if (abc.ctx.host_sent_futures.fetchRemove(handle)) |kv| {
+        try writeHttpUnitResult(try abc.ctx.memory(), ptr, kv.value);
         return (async_mod.ReturnCode{ .completed = 0 }).encode();
     }
     if (abc.ctx.host_result_futures.get(handle)) |outcome| {
@@ -1470,8 +1725,9 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         .blocked => blk: {
             // Remember a parked WRITE's source span: a host file role
             // registered after the fact (write-via-stream under
-            // futures::join!) completes it at registration.
-            if (end.kind == .stream and end.side == .writable)
+            // futures::join!) completes it at registration, and the host
+            // reads a future's value from it (`http3TakeFutureWrite`).
+            if (end.side == .writable)
                 try abc.ctx.pending_writes.put(abc.ctx.alloc, handle, .{ .ptr = ptr, .count = count, .elem_size = abc.elem_size });
             // Remember a parked future READ's destination: a late host
             // resolution (tcp.send outcome at tx-drop / drain-error)
@@ -1485,6 +1741,17 @@ fn p2StreamFutureCopyInner(caller: *Caller, handle: u32, ptr: u32, count: u32) W
         // the host does not implement: a host limitation, not a guest fault.
         .completed => |n| if (n == 0) (async_mod.ReturnCode{ .completed = 0 }).encode() else error.UnsupportedAsyncBuiltin,
     };
+}
+
+/// A wasi:http `result<_, error-code>` at `ptr` (null = ok, else err with
+/// that ordinal and no payload). `error-code` has u64 cases, so the variant
+/// sits @8 and its case payload @16 — `internal-error`'s option disc there.
+pub fn writeHttpUnitResult(mem: Memory, ptr: u32, outcome: ?u8) WasiP2Error!void {
+    const code = outcome orelse return mem.write(ptr, @as(u8, 0));
+    const buf = try mem.sliceAt(ptr, 17);
+    buf[0] = 1;
+    buf[8] = code;
+    buf[16] = 0;
 }
 
 /// `canon stream.cancel-{read,write}` / `future.cancel-{read,write}` (ADR-0189
@@ -1502,6 +1769,19 @@ pub fn p2StreamFutureCancel(caller: *Caller, handle: u32) WasiP2Error!u32 {
         .subtask => unreachable, // SharedTable never stores .subtask (subtask ends stay unlinked)
     };
     return (async_mod.ReturnCode{ .cancelled = @intCast(n) }).encode();
+}
+
+/// The http host roles a stream or future end carries, scrubbed by both drop
+/// paths (the guest's, here, and the host's `drop_transferred_end`): the
+/// handle's at once, the shared's with its last end, whose body bytes are
+/// freed with it.
+pub fn scrubHttpRoles(ctx: *WasiP2Ctx, handle: u32, shared: u32) void {
+    // Unread trailers: nothing else reaches their fields.
+    if (ctx.host_trailer_ok_futures.fetchRemove(handle)) |kv| if (kv.value) |rep| ctx.http_fields.items[rep].deinit(ctx.alloc);
+    _ = ctx.host_sent_futures.remove(handle);
+    if (shared != 0 and (ctx.shared.refcountOf(shared) orelse 0) == 1) {
+        if (ctx.host_body_bytes.fetchRemove(shared)) |kv| ctx.alloc.free(kv.value.data);
+    }
 }
 
 /// `canon stream.drop-{readable,writable}` / `future.drop-{readable,writable}`
@@ -1551,6 +1831,7 @@ pub fn p2StreamFutureDrop(caller: *Caller, handle: u32) WasiP2Error!void {
         _ = ctx.host_result_futures.remove(handle);
         _ = ctx.pending_reads.remove(handle);
         _ = ctx.pending_writes.remove(handle);
+        scrubHttpRoles(ctx, handle, end.shared);
         if (end.shared != 0 and (ctx.shared.refcountOf(end.shared) orelse 0) == 1) {
             _ = ctx.host_sinks.remove(end.shared);
             _ = ctx.host_sources.remove(end.shared);
@@ -1568,4 +1849,40 @@ pub fn p2StreamFutureDrop(caller: *Caller, handle: u32) WasiP2Error!void {
     // (FutureDropBeforeWrite, a guest fault by `mapGuestFault`) + marks the rendezvous
     // DROPPED for the surviving peer (same helper the graph path uses).
     try async_mod.dropEndGuarded(&ctx.streams, &ctx.shared, handle);
+}
+
+test "sweepHttpTables: a slot a live view reaches outlives its request and is freed once the view goes; a spent 0.2 body goes with its request (#688)" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+
+    // Request A, whose handle is gone; the guest keeps a view of its headers,
+    // and a spent 0.2 body still names it.
+    var a_headers: p3http.HttpFields = .{};
+    try a_headers.appendPair(ctx.alloc, "x", "1");
+    const a_fields = try ctx.addHttpFields(a_headers);
+    const a_req = try ctx.addHttpRequest(.{ .headers_rep = a_fields, .path_with_query = try ctx.alloc.dupe(u8, "/a") });
+    const view = try ctx.resources.new(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, a_fields);
+    try ctx.http2.out_bodies.append(ctx.alloc, .{ .req_rep = a_req });
+
+    try sweepHttpTables(&ctx);
+    try testing.expectEqualSlices(u32, &.{a_req}, ctx.http_free.requests.items);
+    try testing.expectEqual(@as(usize, 0), ctx.http_free.fields.items.len);
+    try testing.expectEqual(@as(usize, 1), ctx.http_fields.items[a_fields].entries.items.len);
+    // The spent 0.2 body went with its request, and its slot is taken next.
+    try testing.expectEqual(no_rep, ctx.http2.out_bodies.items[0].req_rep);
+    const st = &ctx.http2;
+    try testing.expectEqual(@as(u32, 0), try addSlot(p2http.State.OutgoingBody, ctx.alloc, &st.out_bodies, &st.free.out_bodies, .{ .req_rep = no_rep }));
+    try testing.expectEqual(@as(usize, 1), st.out_bodies.items.len);
+
+    // Request B reuses A's request slot, then the view goes.
+    try testing.expectEqual(a_req, try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}) }));
+    _ = try ctx.resources.drop(WasiP2Ctx.HTTP_FIELDS_VIEW_RT, view);
+
+    try sweepHttpTables(&ctx);
+    try testing.expectEqual(@as(usize, 0), ctx.http_fields.items[a_fields].entries.items.len);
+    try testing.expectEqual(ctx.http_fields.items.len, ctx.http_free.fields.items.len);
+    try testing.expectEqual(ctx.http_requests.items.len, ctx.http_free.requests.items.len);
 }

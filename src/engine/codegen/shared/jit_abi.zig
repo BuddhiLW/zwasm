@@ -707,14 +707,13 @@ pub fn reifyExnref(rt: *JitRuntime) callconv(.c) usize {
 /// (`exc_ptr`) back into the JIT payload-staging buffer + length, and
 /// returns its `tag_idx` so the emitted `throw_ref` re-enters the throw
 /// dispatcher exactly as a fresh `throw` of the same tag+payload (the
-/// round-trip identity Wasm `throw_ref` requires). `exc_ptr == 0` is a
-/// null exnref — spec says `throw_ref` then TRAPS; route to an uncaught
-/// dispatch (len 0 + no-match sentinel) rather than deref null (the
-/// precise null-trap kind is a follow-up, untested by the wg-3.0 corpus).
+/// round-trip identity Wasm `throw_ref` requires).
 pub fn rethrowFromExnref(rt: *JitRuntime, exc_ptr: usize) callconv(.c) u32 {
+    // Both arches' `throw_ref` emit trap `null_reference` before calling here
+    // (#745), but an earlier zwasm's `.cwasm` still loads and passes a null.
     if (exc_ptr == 0) {
         rt.eh_payload_len = 0;
-        return 0xFFFF_FFFF;
+        return no_local_tag_idx;
     }
     const exc: *exception_mod.Exception = @ptrFromInt(exc_ptr);
     const n = @min(exc.payload_len, exception_mod.max_payload);
@@ -739,7 +738,7 @@ pub fn rethrowFromExnref(rt: *JitRuntime, exc_ptr: usize) callconv(.c) u32 {
 
 /// `eh_thrown_tag_idx` / a `rethrowFromExnref` result meaning "this runtime has
 /// no index for the tag; read `eh_thrown_tag_id` instead". Also what a null
-/// exnref yields, where it makes the dispatch uncaught.
+/// exnref yields, which only an earlier zwasm's code passes.
 pub const no_local_tag_idx: u32 = 0xFFFF_FFFF;
 
 /// Default `memory_grow_fn` — unconditionally refuses growth by
@@ -1011,7 +1010,8 @@ pub fn waitIdxOf(op: zir.ZirOp) u32 {
 /// (the SAME logic the interp `struct_ops.zig` uses), and returns the
 /// `GcRef` (u32 slab offset). Returns `0` (null sentinel) on bad
 /// typeidx / unmaterialised GC substrate / OOM — the JIT caller maps
-/// `0` to a trap. C-ABI; callee-saved regs preserved by the callee.
+/// `0` to an out_of_memory trap (#364; `ops/wasm_3_0/gc_alloc_trap.zig`).
+/// C-ABI; callee-saved regs preserved by the callee.
 pub fn jitGcAlloc(rt: *JitRuntime, typeidx: u32) callconv(.c) u32 {
     if (comptime !wasm_v3_plus) @panic("jitGcAlloc in a sub-v3 build (unreachable — validator rejects GC ops)");
     const heap_opaque = rt.gc_heap orelse return 0;
@@ -1036,7 +1036,8 @@ pub fn jitGcAlloc(rt: *JitRuntime, typeidx: u32) callconv(.c) u32 {
 /// Unlike `jitGcAlloc` (struct, compile-time size), the array total size
 /// depends on the runtime `length` operand → the dedicated 3-arg
 /// trampoline. Returns `0` (null sentinel) on bad typeidx / unmaterialised
-/// GC substrate / OOM — the JIT caller maps `0` to a trap.
+/// GC substrate / OOM — the JIT caller maps `0` to an out_of_memory trap
+/// (#364; `ops/wasm_3_0/gc_alloc_trap.zig`).
 pub fn jitGcAllocArray(rt: *JitRuntime, typeidx: u32, length: u32) callconv(.c) u32 {
     if (comptime !wasm_v3_plus) @panic("jitGcAllocArray in a sub-v3 build (unreachable — validator rejects GC ops)");
     const heap_opaque = rt.gc_heap orelse return 0;
@@ -1058,7 +1059,11 @@ pub fn jitGcAllocArray(rt: *JitRuntime, typeidx: u32, length: u32) callconv(.c) 
 /// `array_ops.zig` arrayNew does. Doing the fill HERE (vs an emitted
 /// machine-code loop) keeps the per-arch emit a plain marshal+CALL, since
 /// the element count is a runtime value. Returns the `GcRef`, or `0` on
-/// bad typeidx / unmaterialised substrate / OOM. NOTE: `init` is the raw
+/// bad typeidx / unmaterialised substrate / OOM — the JIT caller maps `0`
+/// to an out_of_memory trap (#364; `ops/wasm_3_0/gc_alloc_trap.zig`). The
+/// `array.new` emit declines a v128 element (esz>8) at compile time, so the
+/// esz>8 return below is unreachable via the live path (kept as defense;
+/// D-495). NOTE: `init` is the raw
 /// 8 bytes of the value; FP element types (f32/f64) would need the emit
 /// to marshal from an FP reg — currently GPR-only (see debt; matches the
 /// struct.new field-store simplification).
@@ -1072,8 +1077,10 @@ pub fn jitGcAllocArrayFill(rt: *JitRuntime, typeidx: u32, length: u32, init: u64
     const ai = gti.array_infos[typeidx] orelse return 0;
     const esz: u32 = ai.element.size;
     // D-495: init value arrives as a u64 (8 bytes); a v128 element (esz=16) can't
-    // be reconstructed → trap cleanly (return 0) rather than panic on the OOB
-    // slice. Proper fix = pointer-marshal the 16-byte value.
+    // be reconstructed from it. The `array.new` emit declines a v128 element at
+    // compile time (#364), so this guard is unreachable via the live path — kept
+    // as defense (return 0 rather than panic on the OOB slice). Proper fix =
+    // pointer-marshal the 16-byte value.
     if (esz > 8) return 0;
     const ref = object_alloc.allocArrayObject(heap, typeidx, length, ai.element.size, false) catch return 0;
     const ahsz: u32 = @sizeOf(gc_type_info.ArrayHeader);
@@ -1834,6 +1841,13 @@ test "rethrowFromExnref: a reified exnref names its tag by identity, not by inde
         .payload = undefined,
     };
     try testing.expectEqual(@as(u32, 7), rethrowFromExnref(&rt, @intFromPtr(&legacy)));
+}
+
+test "rethrowFromExnref: a null exnref yields the no-index marker and no payload (#745)" {
+    var rt: JitRuntime = std.mem.zeroes(JitRuntime);
+    rt.eh_payload_len = 3;
+    try testing.expectEqual(no_local_tag_idx, rethrowFromExnref(&rt, 0));
+    try testing.expectEqual(@as(u32, 0), rt.eh_payload_len);
 }
 
 test "jitGcAlloc: allocates struct{i32} via the *JitRuntime bridge" {

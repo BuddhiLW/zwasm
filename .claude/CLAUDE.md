@@ -1,6 +1,6 @@
 # zwasm v2
 
-A from-scratch WebAssembly runtime in Zig 0.17.0.
+A from-scratch WebAssembly runtime in Zig 0.17.1.
 
 > Pointers only — detailed plans live in [`.dev/ROADMAP.md`](../.dev/ROADMAP.md),
 > runnable procedures in [`.claude/skills/`](skills/). (The autonomous
@@ -95,7 +95,7 @@ text or code identifiers.
   define). The **extended** checks (lint /
   build-option DCE / ReleaseSafe JIT smoke / AOT cross-compile / `zone_check` /
   `spill_aware`) are gated on `ZWASM_CI_EXTENDED`, which `ci.yml` sets only on
-  the **push to `main`** — they are up to ~20 cold-cache ReleaseSafe builds and
+  the **push to `main`** — they are ~11 cold-cache ReleaseSafe builds per leg and
   would dominate every PR's wall-clock (rationale in `ci.yml`).
   Doc-only PRs auto-skip the heavy legs (still green via `ci-required`) — the
   PR's last push decides, and the `merge_group` run gates the merged tree
@@ -187,7 +187,7 @@ text or code identifiers.
 feature / engine / interp / wasi / api / cli / diagnostic / support /
 platform — shape per ADR-0023 + ADR-0024).
 `include/` public C headers. `build.zig` build script. `flake.nix` Nix
-dev shell pinned to Zig 0.17.0.
+dev shell pinned to Zig 0.17.1.
 `.dev/` ROADMAP + debt + lessons + decisions + phase_log + setup
 docs (+ the frozen handover.md).
 `.claude/` settings, skills, rules, output styles.

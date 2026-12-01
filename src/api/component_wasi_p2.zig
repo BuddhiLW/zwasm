@@ -1,9 +1,10 @@
-// FILE-SIZE-EXEMPT: the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split.
+// FILE-SIZE-EXEMPT: (cap=2560) the WASI-P2 trampoline surface + classifier + component orchestration (ADR-0207 (b), M4-measured 2026-08-12); the P2 fs/sockets sub-split had no positive ADR-0099 condition (spec-closed clusters but shallow <300-LOC net gains), so honest-exempt over metric-split. 2026-11-10 +45 for the drop path's `sent` resolution and response trailers, and the drop-unsent test (#703, #704).
 //! WASI **Preview 2** trampolines + classifier + component orchestration —
 //! ADR-0207 (b). The substrate (`WasiP2Ctx`, engines, straddle helpers)
 //! lives in `component_wasi_ctx.zig`; the 0.3 layer in
-//! `component_wasi_p3_host.zig`. This file is also the compat surface:
-//! external importers keep resolving every historical pub symbol here.
+//! `component_wasi_p3_host.zig` and `component_wasi_p3_http.zig`. This file
+//! is also the compat surface: external importers keep resolving every
+//! historical pub symbol here.
 
 const std = @import("std");
 
@@ -41,6 +42,7 @@ const ctx_mod = @import("component_wasi_ctx.zig");
 const lower_realloc = @import("component_lower_realloc.zig");
 const p3h = @import("component_wasi_p3_host.zig");
 const p2http = @import("component_wasi_p2_http.zig");
+const http3_host = @import("component_wasi_p3_http.zig");
 
 // Substrate re-exports (compat surface, ADR-0207 I1) + local aliases so the
 // moved trampoline bodies read unchanged.
@@ -99,9 +101,10 @@ const p2StreamFutureCancel = ctx_mod.p2StreamFutureCancel;
 const p2StreamFutureDrop = ctx_mod.p2StreamFutureDrop;
 
 // P3-side pubs (consumed by component_wasi_p3.zig; re-export per ADR-0207 I1).
-pub const http3DropTransferredEnd = p3h.http3DropTransferredEnd;
-pub const pollPendingClientSends = p3h.pollPendingClientSends;
-pub const http3RegisterCaptureSink = p3h.http3RegisterCaptureSink;
+pub const http3DropTransferredEnd = http3_host.http3DropTransferredEnd;
+pub const pollPendingClientSends = http3_host.pollPendingClientSends;
+pub const http3RegisterCaptureSink = http3_host.http3RegisterCaptureSink;
+pub const http3ResolveSent = http3_host.http3ResolveSent;
 
 pub fn p2GetStdout(caller: *Caller) WasiP2Error!u32 {
     const ctx = caller.data(WasiP2Ctx);
@@ -486,8 +489,12 @@ fn p2ResourceDrop(caller: *Caller, self_handle: u32) WasiP2Error!void {
                     const resp = &ctx.http_responses.items[h.rep];
                     if (resp.headers_rep < ctx.http_fields.items.len)
                         ctx.http_fields.items[resp.headers_rep].deinit(ctx.alloc);
+                    if (resp.trailers_rep) |t| ctx.http_fields.items[t].deinit(ctx.alloc);
+                    resp.trailers_rep = null;
                     ctx.p3().drop_transferred_end(ctx, resp.trailers_future);
                     if (resp.contents_stream) |s| ctx.p3().drop_transferred_end(ctx, s);
+                    // Untransmitted: its future resolves ok, as an unsent request's `sent`.
+                    try ctx.p3().resolve_http_sent(ctx, resp.sent_readable, &resp.sent_writable, null);
                     p2http.releaseResponse(ctx, h.rep);
                 }
             },
@@ -502,6 +509,8 @@ fn p2ResourceDrop(caller: *Caller, self_handle: u32) WasiP2Error!void {
                         ctx.http_fields.items[req.headers_rep].deinit(ctx.alloc);
                     ctx.p3().drop_transferred_end(ctx, req.trailers_future);
                     if (req.contents_stream) |s| ctx.p3().drop_transferred_end(ctx, s);
+                    // Unsent: `sent` resolves ok, as wasmtime's does.
+                    try ctx.p3().resolve_http_sent(ctx, req.sent_readable, &req.sent_writable, null);
                     p2http.releaseRequest(ctx, h.rep);
                     req.deinit(ctx.alloc);
                 }
@@ -535,14 +544,14 @@ test "D-444 II: p2ResourceDrop(HTTP_REQUEST_RT) — releases transferred ends + 
         .name = try ctx.alloc.dupe(u8, "x"),
         .value = try ctx.alloc.dupe(u8, "y"),
     });
-    try ctx.http_fields.append(ctx.alloc, flds);
-    try ctx.http_requests.append(ctx.alloc, .{
+    const fields_rep = try ctx.addHttpFields(flds);
+    const req_rep = try ctx.addHttpRequest(.{
         .path_with_query = try ctx.alloc.dupe(u8, "/probe?q=1"),
-        .headers_rep = 0,
+        .headers_rep = fields_rep,
         .contents_stream = strm.readable,
         .trailers_future = fut.readable,
     });
-    const h = try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, 0);
+    const h = try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, req_rep);
 
     try p2ResourceDrop(&caller, h);
 
@@ -557,9 +566,72 @@ test "D-444 II: p2ResourceDrop(HTTP_REQUEST_RT) — releases transferred ends + 
     // testing allocator's leak check at ctx.deinit.
 
     // A request with NO transferred ends (trailers_future = 0) drops benignly.
-    try ctx.http_requests.append(ctx.alloc, .{ .headers_rep = 99 });
-    const h2 = try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, 1);
+    const h2 = try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, try ctx.addHttpRequest(.{ .headers_rep = 99 }));
     try p2ResourceDrop(&caller, h2);
+}
+
+test "a 0.3 request dropped unsent resolves its sent future ok, and an unread answer goes with its reader (#703)" {
+    const testing = std.testing;
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    p3h.installP3Hooks(&ctx);
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    var abc: AsyncBuiltinCtx = .{ .ctx = &ctx, .type_index = 0 };
+    var copy_caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &abc };
+    const mem = try ctx.memory();
+
+    var sent: [2]u32 = undefined;
+    for (&sent) |*s| {
+        const fut = try async_mod.newFuturePair(&ctx.streams, &ctx.shared, null);
+        const req = try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, try ctx.addHttpRequest(.{ .headers_rep = 99, .sent_readable = fut.readable, .sent_writable = fut.writable }));
+        try p2ResourceDrop(&caller, req);
+        s.* = fut.readable;
+    }
+    try mem.write(@as(u32, 64), @as(u8, 0xaa));
+    try testing.expectEqual((async_mod.ReturnCode{ .completed = 0 }).encode(), try ctx_mod.p2FutureCopy(&copy_caller, sent[0], 64));
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 64));
+    // [1] is never read: its answer leaves with the reader.
+    try testing.expectEqual(@as(u32, 1), ctx.host_sent_futures.count());
+    try ctx_mod.p2StreamFutureDrop(&copy_caller, sent[1]);
+    try testing.expectEqual(@as(u32, 0), ctx.host_sent_futures.count());
+    try testing.expectError(async_mod.Error.InvalidHandle, ctx.streams.get(sent[1]));
+}
+
+test "a 0.3 response dropped untransmitted resolves the future response.new returned ok, for a read parked before or issued after (#734)" {
+    const testing = std.testing;
+    const rig = try http3_host.Http3Rig.create();
+    defer rig.destroy();
+    const ctx = rig.ctx;
+    p3h.installP3Hooks(ctx);
+    const mem = try ctx.memory();
+    const completed = (async_mod.ReturnCode{ .completed = 0 }).encode();
+
+    const parked = try rig.newResponse(true);
+    try mem.write(@as(u32, 64), @as(u8, 0xaa));
+    try testing.expectEqual((async_mod.ReturnCode{ .blocked = {} }).encode(), try ctx_mod.p2FutureCopy(rig.copy_caller, parked.sent, 64));
+    try p2ResourceDrop(rig.caller, parked.handle);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 64));
+    try testing.expectEqual(completed, (try ctx.streams.get(parked.sent)).takePendingEvent().?.payload);
+
+    const later = try rig.newResponse(false);
+    const w = ctx.http_responses.items[later.rep].sent_writable;
+    try p2ResourceDrop(rig.caller, later.handle);
+    try testing.expectError(async_mod.Error.InvalidHandle, ctx.streams.get(w));
+    try mem.write(@as(u32, 96), @as(u8, 0xaa));
+    try testing.expectEqual(completed, try ctx_mod.p2FutureCopy(rig.copy_caller, later.sent, 96));
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 96));
+    try testing.expectEqual(@as(u32, 0), ctx.host_sent_futures.count());
 }
 
 test "0.2 append-via-stream: two append streams on one file each write at the end the other left" {

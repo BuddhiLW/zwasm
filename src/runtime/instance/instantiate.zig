@@ -295,8 +295,7 @@ pub fn frontendValidate(alloc: std.mem.Allocator, binary: []const u8) bool {
                     diagnostic.setDiag(.validate, .other, .unknown, "table init expr is not a valid constant expression (§3.3.13.1)", .{});
                     return false;
                 },
-                // The GC type algebra this walker declines to enter; an
-                // untypeable shape must not be reported as invalid.
+                // Deeper than the walker's stack; not judged here.
                 .undeterminable => {},
             }
         }
@@ -446,9 +445,28 @@ pub fn frontendValidate(alloc: std.mem.Allocator, binary: []const u8) bool {
                             diagnostic.setDiag(.validate, .other, .unknown, "elem segment offset is not a valid constant expression (§3.3.13.1)", .{});
                             return false;
                         },
-                        // Untypeable by this walker, so not judged here.
+                        // Deeper than the walker's stack; not judged here.
                         .undeterminable => {},
                     }
+                }
+            }
+            // §3.4.9 `check_elem` — every item is a constant expression of
+            // the segment's element type, in any mode. An item sees every
+            // global, as the offset does.
+            const item_scope: validator.ConstExprScope = .{
+                .globals = global_entries,
+                .func_type_indices = func_type_indices,
+                .types = &types_owned,
+            };
+            for (seg.item_src) |item| {
+                switch (validator.validateConstExpr(item, seg.elem_type, item_scope)) {
+                    .ok => {},
+                    .invalid => {
+                        diagnostic.setDiag(.validate, .other, .unknown, "elem segment item is not a constant expression of the segment's type (§3.4.9)", .{});
+                        return false;
+                    },
+                    // Deeper than the walker's stack; not judged here.
+                    .undeterminable => {},
                 }
             }
             for (seg.funcidxs) |fidx| {
@@ -531,7 +549,7 @@ pub fn frontendValidate(alloc: std.mem.Allocator, binary: []const u8) bool {
                     diagnostic.setDiag(.validate, .other, .unknown, "data segment offset is not a valid constant expression (§3.3.13.1)", .{});
                     return false;
                 },
-                // Untypeable by this walker, so not judged here.
+                // Deeper than the walker's stack; not judged here.
                 .undeterminable => {},
             }
         }
@@ -1473,7 +1491,7 @@ pub fn instantiateRuntime(
                                 return e;
                         for (refs) |*r| r.* = v;
                     } else {
-                        for (refs) |*r| r.* = .{ .ref = Value.null_ref };
+                        for (refs) |*r| r.* = Value.fromRef(Value.null_ref);
                     }
                     tbl_storage[imp_table_count + i] = .{
                         .refs = refs,
@@ -1593,7 +1611,7 @@ pub fn instantiateRuntime(
                     const rs = try a.alloc(Value, seg.funcidxs.len);
                     for (seg.funcidxs, 0..) |fidx, j| {
                         if (fidx == std.math.maxInt(u32)) {
-                            rs[j] = .{ .ref = Value.null_ref };
+                            rs[j] = Value.fromRef(Value.null_ref);
                         } else if (is_funcref_family and sections.elemEntryIsGlobalGet(fidx)) {
                             // Only a func-family slot can carry the marker: a
                             // negative i31 in an i31ref slot sets the same bit.
@@ -1604,7 +1622,7 @@ pub fn instantiateRuntime(
                             if (fidx >= rt.func_entities.len) return error.InvalidElementFuncIndex;
                             rs[j] = Value.fromFuncRef(&rt.func_entities[fidx]);
                         } else {
-                            rs[j] = .{ .ref = @as(u64, fidx) };
+                            rs[j] = Value.fromRef(fidx);
                         }
                     }
                     break :blk rs;

@@ -84,11 +84,11 @@ pub fn build(b: *std.Build) void {
     // strips the whole `src/feature/component/` + P2-host subsystem (~156 KB
     // of a 1.9 MB ReleaseFast binary, measured at ADR-0182) via the same
     // comptime fences that read `enable_component`.
-    const enable_component = @intFromEnum(wasi_level) >= @intFromEnum(WasiLevel.p2);
+    const enable_component = @backingInt(wasi_level) >= @backingInt(WasiLevel.p2);
     // ADR-0193 P3 — the P3/async host (component_wasi_p3.zig + component/async.zig)
     // compiles only at `wasi_level >= .p3`, the default. `-Dwasi=p2` opts out of
     // async — a p2 build emits zero p3-async symbols (DCE-assertable).
-    const enable_wasi_p3 = @intFromEnum(wasi_level) >= @intFromEnum(WasiLevel.p3);
+    const enable_wasi_p3 = @backingInt(wasi_level) >= @backingInt(WasiLevel.p3);
 
     const options = b.addOptions();
     options.addOption(WasmLevel, "wasm_level", wasm_level);
@@ -467,7 +467,7 @@ pub fn build(b: *std.Build) void {
     // separate root of `src/zwasm.zig` rooting its own executable — never
     // co-compiled with `core` in one exe, so the ADR-0028 dual-
     // `build_options`-root hazard does not apply.
-    const comp_wasi_level: WasiLevel = if (@intFromEnum(wasi_level) >= @intFromEnum(WasiLevel.p2)) wasi_level else .p2;
+    const comp_wasi_level: WasiLevel = if (@backingInt(wasi_level) >= @backingInt(WasiLevel.p2)) wasi_level else .p2;
     const comp_options = b.addOptions();
     comp_options.addOption(WasmLevel, "wasm_level", wasm_level);
     comp_options.addOption(WasiLevel, "wasi_level", comp_wasi_level);
@@ -475,7 +475,7 @@ pub fn build(b: *std.Build) void {
     comp_options.addOption(bool, "trace_ringbuffer", trace_ringbuffer);
     comp_options.addOption(bool, "trace_stackprobe", trace_stackprobe);
     comp_options.addOption(bool, "enable_component", true);
-    comp_options.addOption(bool, "enable_wasi_p3", @intFromEnum(comp_wasi_level) >= @intFromEnum(WasiLevel.p3));
+    comp_options.addOption(bool, "enable_wasi_p3", @backingInt(comp_wasi_level) >= @backingInt(WasiLevel.p3));
     comp_options.addOption([]const u8, "version", zon.version);
     const comp_options_mod = comp_options.createModule();
     const core_comp = b.createModule(.{
@@ -565,6 +565,7 @@ pub fn build(b: *std.Build) void {
     // `core_tests` omits the async tests.
     const p3_tests = b.addTest(.{ .root_module = core_p3, .filters = test_filters });
     const run_p3_tests = b.addRunArtifact(p3_tests);
+    for ([_]*std.Build.Step.Run{ run_core_tests, run_p3_tests }) |run| addTreeInputs(b, run, "test/component/wasip3_official");
 
     // `zig build test-spec-simd` — §9.9 per ADR-0045. SIMD spec
     // assertion runner (parallel to spec_assert_runner). §9.9-a
@@ -1057,6 +1058,29 @@ pub fn build(b: *std.Build) void {
     const run_aot_diff_unit = b.addRunArtifact(aot_diff_unit_tests);
     test_step.dependOn(&run_aot_diff_unit.step);
 
+    // One module compiled twice in-process and once in a child process
+    // must give byte-identical `.cwasm` files. The engine is the ReleaseSafe
+    // floor (ADR-0177), the mode the released CLI is built in; the Debug
+    // engine's const-expr values are pinned by the unit tests in
+    // `instantiate_const_expr.zig`.
+    const cwasm_determinism_mod = createSanitizedModule(b, sanitize_opts, .{
+        .root_source_file = b.path("test/aot/cwasm_determinism.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cwasm_determinism_mod.addImport("zwasm", zwasm_lib_mod);
+    const cwasm_determinism_exe = b.addExecutable(.{
+        .name = "zwasm-cwasm-determinism",
+        .root_module = cwasm_determinism_mod,
+    });
+    // Position-independent, so the child loads at another address (macOS
+    // and Windows executables already are).
+    if (target.result.os.tag == .linux) cwasm_determinism_exe.pie = true;
+    const run_cwasm_determinism = b.addRunArtifact(cwasm_determinism_exe);
+    run_cwasm_determinism.has_side_effects = true;
+    test_step.dependOn(&run_cwasm_determinism.step);
+    b.step("test-cwasm-determinism", "The same module compiles to the same .cwasm bytes, in-process and across processes").dependOn(&run_cwasm_determinism.step);
+
     // `zig build test-realworld-run` — Phase 6 / §9.6 / 6.1
     // chunk b. Drives each fixture through `cli_run.runWasm`
     // end-to-end (engine → store → WASI → instantiate → entry
@@ -1383,6 +1407,28 @@ pub fn build(b: *std.Build) void {
     const test_cli_component_entry_step = b.step("test-cli-component-entry", "Run `zwasm run` on components with and without wasi:cli/run and --invoke, and require each exit code, stdout and stderr (issue #622)");
     if (enable_component) test_cli_component_entry_step.dependOn(&run_cli_component_entry.step);
 
+    // `zig build test-cli-serve` — issue #688: `zwasm serve` answers each
+    // vendored `http-service*` manifest's requests over real HTTP and stops on
+    // SIGINT with exit 0. Only a `-Dwasi=p3` build has `serve`.
+    const cli_serve_mod = createSanitizedModule(b, sanitize_opts, .{
+        .root_source_file = b.path("test/runners/serve_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    cli_serve_mod.addImport("spawned_cli", spawned_cli_mod);
+    const cli_serve_exe = b.addExecutable(.{
+        .name = "zwasm-cli-serve",
+        .root_module = cli_serve_mod,
+    });
+    const run_cli_serve = b.addRunArtifact(cli_serve_exe);
+    run_cli_serve.addArtifactArg(exe_rs); // the CLI under test (ADR-0177 floor)
+    run_cli_serve.addArg(pathFromRoot(b, "test/component/wasip3_official"));
+    run_cli_serve.addArg(pathFromRoot(b, "test/edge_cases/p10/clang_smoke/loop_sum.wasm"));
+    run_cli_serve.addArg(pathFromRoot(b, "test/component/http_service_await_sent.wasm"));
+    run_cli_serve.has_side_effects = true;
+    const test_cli_serve_step = b.step("test-cli-serve", "Serve each vendored wasi:http/service component with `zwasm serve`, send its manifest's requests over HTTP and require the responses, a clean SIGINT stop, and the refusals (issue #688)");
+    if (enable_wasi_p3) test_cli_serve_step.dependOn(&run_cli_serve.step);
+
     // `zig build test-cli-invalid-module` — issue #233: `zwasm run` (both
     // drivers) and `zwasm compile` refuse the same invalid module with the
     // same reason on stderr, whether the front-end validator or the JIT's own
@@ -1431,9 +1477,47 @@ pub fn build(b: *std.Build) void {
     run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/poll_sleep.wasm"));
     run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/f32_param_three_results.wasm"));
     run_cli_usage.addArg(pathFromRoot(b, "test/component/wasi_p2_tcp_rust.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/catch_to_loop.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/catch_to_loop_ref_result.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/catch_to_loop_params.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/catch_to_loop_unset_params.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/if_dead_then_arm.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/short_frame_f64.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/if_branch_own_label.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/catch_to_func.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/catch_all_to_func.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/merge_moves.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/merge_moves_v128.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/merge_moves_br_on.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/merge_moves_br_on_null_loop.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/br_on_null_loop.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/throw_ref_null.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/gc_alloc_trap.wasm"));
+    run_cli_usage.addArg(pathFromRoot(b, "test/runners/fixtures/cli_usage/gc_v128_array_new.wasm"));
     run_cli_usage.has_side_effects = true;
-    const test_cli_usage_step = b.step("test-cli-usage", "Run `zwasm run` with unknown, misplaced and value-swallowing options and require a usage error (exit 2), and `--` and post-path options to reach the module (issues #236, #232); a SIMD module the interpreter cannot run fails with each engine's reason (#597); `--timeout` fires during a `poll_oneoff` sleep (#598); the JIT refuses an f32 param with three results (#618); a component reaches the network only with --allow-network");
+    const test_cli_usage_step = b.step("test-cli-usage", "Run `zwasm run` with unknown, misplaced and value-swallowing options and require a usage error (exit 2), and `--` and post-path options to reach the module (issues #236, #232); a SIMD module the interpreter cannot run fails with each engine's reason (#597); `--timeout` fires during a `poll_oneoff` sleep (#598); the JIT refuses an f32 param with three results (#618); a component reaches the network only with --allow-network; a catch clause whose label is a loop branches to its header (#369), and a catch clause whose label is the function's own label returns the delivered values; an `if` whose then-arm ends in `unreachable` returns the else arm's value on every engine (#739); a block that closes short of its result before any vreg exists traps on every engine (#399); an `if` with no else whose then arm branches to its own label gives its params or the branch's values on every engine; two edges into one merge whose values sit in each other's places each deliver their own values; `br_on_null` to a loop branches when its operand is null, with and without a fuel budget; `throw_ref` of a null exnref traps on every engine (#745); a GC allocation past the heap cap traps out_of_memory on the JIT as on the interpreter (#364)");
     test_cli_usage_step.dependOn(&run_cli_usage.step);
+
+    // `zig build test-catch-label-matrix` — #369: a `try_table` catch clause and
+    // the label it targets, over the shapes its axes span, built as modules here
+    // and run with `--engine interp` and `--engine jit`; both must print the
+    // value the runner computes, trap where it says, or (the JIT) decline.
+    const catch_matrix_mod = createSanitizedModule(b, sanitize_opts, .{
+        .root_source_file = b.path("test/runners/catch_label_matrix_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    catch_matrix_mod.addImport("spawned_cli", spawned_cli_mod);
+    const catch_matrix_exe = b.addExecutable(.{
+        .name = "zwasm-catch-label-matrix",
+        .root_module = catch_matrix_mod,
+    });
+    const run_catch_matrix = b.addRunArtifact(catch_matrix_exe);
+    run_catch_matrix.addArtifactArg(exe_rs); // the CLI under test (ADR-0177 floor)
+    _ = run_catch_matrix.addOutputDirectoryArg("catch_label_matrix");
+    run_catch_matrix.has_side_effects = true;
+    const test_catch_matrix_step = b.step("test-catch-label-matrix", "Run every shape of a try_table catch clause and its label (block or loop, 0-2 labels out, the four clause kinds, no/i32/f64/funcref payload, a loop's result, values from constants or from `unreachable`) on --engine interp and --engine jit, and require the value the runner computes or the trap it predicts; the JIT may decline only a loop param no value was made for (#369)");
+    test_catch_matrix_step.dependOn(&run_catch_matrix.step);
 
     // `zig build test-wasi-p1-official` — the OFFICIAL wasi-testsuite
     // wasm32-wasip1 corpus (D-582). Deliberately NOT in `test-all` yet: the
@@ -1837,12 +1921,15 @@ pub fn build(b: *std.Build) void {
     test_all_step.dependOn(&run_fuzz_exec.step); // D-469 interp-vs-JIT exec differential (exec_seed; toolchain-free, 3-host)
     test_all_step.dependOn(&run_aot_diff.step); // AOT campaign Phase II cross-process .wasm-vs-.cwasm differential (toolchain-free, 3-host)
     test_all_step.dependOn(&run_aot_diff_unit.step); // the `verdict` / `rowExpired` rows the empty known_table cannot reach
+    test_all_step.dependOn(&run_cwasm_determinism.step); // the same module compiles to the same `.cwasm` bytes, in-process and across processes
     test_all_step.dependOn(&run_cli_stdin.step); // issue #257 CLI stdin → guest fd 0
     test_all_step.dependOn(&run_cli_argv0.step); // issue #256 CLI argv[0] = base name
     test_all_step.dependOn(&run_cli_default_entry.step); // issue #220 default-entry parity across the two run drivers
     if (enable_component) test_all_step.dependOn(&run_cli_component_entry.step); // issue #622 a component's entry by name, --invoke by WIT type
+    if (enable_wasi_p3) test_all_step.dependOn(&run_cli_serve.step); // issue #688 zwasm serve answers a wasi:http/service component over HTTP
     test_all_step.dependOn(&run_cli_invalid_module.step); // issue #233 the same verdict from run, run --engine=jit and compile
     test_all_step.dependOn(&run_cli_usage.step); // issues #236 / #232 run's options: unknown = exit 2, `--` ends them
+    test_all_step.dependOn(&run_catch_matrix.step); // #369 catch clause x label shapes, interp vs JIT
     test_all_step.dependOn(&run_spawned_cli_unit.step); // the `--version` mode parser every spawning runner goes through
     test_all_step.dependOn(&run_wasi_p1.step);
     // §9.7 / 7.8 row close (D-045 chunks 1-14 fully discharged):
@@ -1873,7 +1960,7 @@ pub fn build(b: *std.Build) void {
     test_all_step.dependOn(&run_threads_assert.step); // §17.4 D-301 atomics corpus
     test_all_step.dependOn(&run_comp_spec_assert.step); // E1 Component Model spec corpus (ADR-0170)
     test_all_step.dependOn(&run_p2_tests.step); // ADR-0193 — unit tests of the -Dwasi=p2 build
-    if (@intFromEnum(wasi_level) < @intFromEnum(WasiLevel.p3)) test_all_step.dependOn(&run_p3_tests.step);
+    if (@backingInt(wasi_level) < @backingInt(WasiLevel.p3)) test_all_step.dependOn(&run_p3_tests.step);
     // ADR-0174 win-harden-I: assert the resource runners FAIL on a missing
     // corpus root (no silent "0 manifests" skip) on EVERY host incl. the Windows host.
     test_all_step.dependOn(&run_simd_absent.step);
@@ -1950,6 +2037,45 @@ pub fn build(b: *std.Build) void {
 /// GCC on the host has libstdc++ headers and the newest does not (gcc-14
 /// next to g++-13 only), and `-Werror` would fail C that includes no C++.
 const strict_c_flags: []const []const u8 = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-gcc-install-dir-libstdcxx" };
+
+/// Declare every file under `sub_path` an input of `run`. A unit-test run
+/// has no side effects, so it is cached on its declared inputs alone, and a
+/// corpus the tests read through the cwd is not one: without this, a run
+/// after a corpus-only change reports the previous result. The configuration
+/// is cached too, so each directory's listing is declared as what it depends
+/// on; otherwise a file added later would not be an input.
+///
+/// A tree without `sub_path` declares no input: the package (`.paths` in
+/// build.zig.zon) ships no `test/`, and this runs on every `zig build`, a
+/// consumer's included. A configuration that depends on a missing directory
+/// fails, so the directory is opened before it is declared, and a missing one
+/// declares its nearest existing ancestor instead: creating the corpus later
+/// then repeats the configuration, which declares its files.
+fn addTreeInputs(b: *std.Build, run: *std.Build.Step.Run, sub_path: []const u8) void {
+    const io = b.graph.io;
+    var dir = b.root.openDir(io, sub_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            var ancestor = std.Io.Dir.path.dirname(sub_path) orelse "";
+            while (ancestor.len != 0) : (ancestor = std.Io.Dir.path.dirname(ancestor) orelse "") {
+                b.root.access(io, ancestor, .{}) catch continue;
+                break;
+            }
+            return b.dependOnDirectoryContents(b.path(ancestor));
+        },
+        else => std.debug.panic("unit-test corpus '{s}' not openable: {t}", .{ sub_path, err }),
+    };
+    defer dir.close(io);
+    b.dependOnDirectoryContents(b.path(sub_path));
+    var it = dir.iterate();
+    while (it.next(io) catch |err| std.debug.panic("listing '{s}': {t}", .{ sub_path, err })) |entry| {
+        const path = b.pathJoin(&.{ sub_path, entry.name });
+        switch (entry.kind) {
+            .file => run.addFileInput(b.path(path)),
+            .directory => addTreeInputs(b, run, path),
+            else => {},
+        }
+    }
+}
 
 /// Zig 0.16's `b.pathFromRoot`, removed in 0.17 along with `b.build_root`.
 fn pathFromRoot(b: *std.Build, sub_path: []const u8) []u8 {

@@ -5,7 +5,7 @@ zwasm on a fresh machine. If any other document disagrees with this one about
 the development environment, this one wins (design/architecture questions are
 owned by [`.dev/ROADMAP.md`](../.dev/ROADMAP.md)).
 
-**The short version: you need Zig 0.17.0 and `wasm-tools`.** The authoritative
+**The short version: you need Zig 0.17.1 and `wasm-tools`.** The authoritative
 test gate is GitHub CI, which runs the 3-OS matrix on every pull request
 (every leg blocking) — you do not need multiple machines, SSH hosts,
 Nix, or any maintainer-specific setup to contribute.
@@ -21,7 +21,7 @@ zig build test-all       # every enabled test layer (what CI runs)
 zig fmt src/             # format before committing
 ```
 
-`zig version` must print `0.17.0` — the project pins it exactly
+`zig version` must print `0.17.1` — the project pins it exactly
 (`.github/versions.lock`, `flake.nix`). Get it from
 [ziglang.org/download](https://ziglang.org/download/) or via the Nix shell
 below.
@@ -49,7 +49,7 @@ and the wasm level is the strip lever.
 
 | Tool | Status | Used for |
 |---|---|---|
-| Zig 0.17.0 (exact) | **required** | everything |
+| Zig 0.17.1 (exact) | **required** | everything |
 | git | **required** | everything |
 | [wasmtime](https://wasmtime.dev/) | optional | differential oracle in some suites — absent = those comparisons **skip**, never fail |
 | Nix (flakes) | optional | reproducible dev shell (`nix develop`), fixture regeneration shells |
@@ -106,8 +106,10 @@ in) — plus
 `test-wasi-p1-official`, which blocks from a step of its own rather than from
 inside the script (ADR-0225). The extended
 static/build checks (lint, the build-option DCE matrix, AOT cross-compile,
-`zone_check`) run on the merge to `main`, not per PR — they are up to ~20
-cold-cache builds and would dominate every PR's wall-clock. A failure of that
+`zone_check`) run on the merge to `main`, not per PR — they are ~11
+cold-cache ReleaseSafe builds per leg and would dominate every PR's
+wall-clock. That run skips the core gate when the queue run passed the same
+commit (#691). A failure of that
 `main` run is reported as a comment on the open `ci:main-failure` issue, since
 the run's actor is the merge queue's bot and GitHub notifies nobody (#312).
 All four legs are blocking (ADR-0211 D3, #545). There is no additional hidden gate
@@ -133,8 +135,13 @@ leg's content except for the one blocking step beside it:
 bash scripts/ci_gate.sh                    # core (fmt + test-all)
 ZWASM_CI_RELEASESAFE_UNIT=1 bash scripts/ci_gate.sh  # + the ReleaseSafe unit tests (the Linux + Windows rows)
 ZWASM_CI_EXTENDED=1 bash scripts/ci_gate.sh  # + lint/DCE/AOT/zone checks (Unix)
+ZWASM_CI_CORE=0 ZWASM_CI_EXTENDED=1 bash scripts/ci_gate.sh  # extended alone (the push to main)
 zig build test-wasi-p1-official            # the blocking step outside the script
 ```
+
+On Apple Silicon the extended lines build the DCE matrix for x86_64-linux as
+well as natively. CI's macOS leg leaves those nine builds to its x86_64-linux
+leg; add `ZWASM_CI_DCE_NATIVE_ONLY=1` to run what that leg runs.
 
 ## Cutting a release
 
@@ -156,10 +163,13 @@ its own (ADR-0156). Three manual steps; the rest is the `release` workflow.
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds
 and packages all four targets in ReleaseSafe (macOS aarch64, Linux
-x86_64/aarch64, Windows x86_64), then creates the GitHub Release with the
-archives and `SHA256SUMS`. The workflow runs no tests: the tag's
-correctness rests on the `main` run that already verified the commit
-under it, so check that run completed before pushing the tag. The Release
+x86_64/aarch64, Windows x86_64), attests each archive's build provenance,
+then creates the GitHub Release with the archives and `SHA256SUMS`. A user
+checks an archive with `gh attestation verify <archive> --repo zwasm/zwasm`.
+The workflow runs no tests: the tag's
+correctness rests on the commit's queue run (the core gate) and its `main`
+run (the extended checks), so check the `main` run completed before pushing
+the tag. The Release
 notes are GitHub's generated pull-request list unless a Release for the tag
 already exists — to hand-write them, create the Release (with the CHANGELOG
 section as its body) before the workflow reaches that step, or edit it

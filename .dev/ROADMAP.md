@@ -47,7 +47,7 @@
 ### 1.1 Mission
 
 **A from-scratch redesign of zwasm: a standalone WebAssembly runtime
-in Zig 0.17.0 that ships WebAssembly 3.0 conformance, wasm-c-api
+in Zig 0.17.1 that ships WebAssembly 3.0 conformance, wasm-c-api
 ecosystem compatibility, and a dual-backend (interpreter + JIT-arm64
 + JIT-x86) single-pass JIT, with clean architecture from day 1.**
 
@@ -95,7 +95,7 @@ ecosystem bar, not because v1 had it):
 | WASI 0.1                    | Complete                                                                                               |
 | **Component Model**         | **wasmtime-equivalent — SHIPPED** (ADR-0170/0181/0182; default-ON via `-Dwasi>=p2`, `-Dwasi=p1` = lean opt-out per ADR-0193; campaign closed 2026-06-13, corpus 158/0/0) |
 | **WASI 0.2 (preview2)**     | **wasmtime-equivalent native host** (ADR-0170/0180; CLI world + fs + sockets-TCP shipped)              |
-| **WASI 0.3 (preview3)**     | **released 2026-06-11; CM-async-based** (async func / stream / future) — **FULL COVERAGE** of all six 0.3.0 proposals (cli/clocks/random/filesystem/sockets/http), official corpus 45/45 green (§9.0 Front D / **D-335** / **ADR-0205** phases A–E complete; opt-in `-Dwasi=p3`) |
+| **WASI 0.3 (preview3)**     | **released 2026-06-11; CM-async-based** (async func / stream / future) — **FULL COVERAGE** of all six 0.3.0 proposals (cli/clocks/random/filesystem/sockets/http), official corpus 55/55 green (§9.0 Front D / **D-335** / **ADR-0205** phases A–E complete; opt-in `-Dwasi=p3`) |
 | 4-platform JIT              | aarch64-darwin / aarch64-linux / x86_64-linux / x86_64-windows                                         |
 | Spec testsuite              | 100 %, 0 skip                                                                                          |
 | **wasm-c-api conformance**  | **Standard `wasm.h`** (the interface wasmtime/wasmer follow) + minimal `wasi.h` / `zwasm.h` extensions |
@@ -967,7 +967,7 @@ zwasm/
 ├── legal/                      # THIRD_PARTY.md
 ├── .envrc                      # use flake
 ├── .gitignore                  # zig-out, .zig-cache, private/, etc.
-├── flake.nix                   # Zig 0.17.0 + hyperfine + yq + wabt
+├── flake.nix                   # Zig 0.17.1 + hyperfine + yq + wabt
 ├── flake.lock                  # nix lock
 ├── build.zig                   # build script with -Dwasm / -Dwasi / -Dengine flags
 ├── build.zig.zon               # package metadata (real fingerprint)
@@ -1046,7 +1046,7 @@ zwasm/
 │   │   ├── vec.zig
 │   │   ├── trap_surface.zig
 │   │   └── cross_module.zig
-│   ├── cli/                    # CLI exe entry + subcommands (run + compile; ADR-0159)
+│   ├── cli/                    # CLI exe entry + subcommands (run + compile; ADR-0159; serve, ADR-0205 D4)
 │   │   ├── main.zig            # Juicy Main (CLI exe entry; per ADR-0024 D-4)
 │   │   ├── run.zig
 │   │   ├── compile.zig         # Phase 12
@@ -1892,6 +1892,7 @@ wasmtime/wazero-aligned あるべき論 shape is `run` + `compile` plus standard
 ```
 zwasm run        <wasm-or-cwasm-file> [args...]
 zwasm compile    <wasm-file> [-o output.cwasm]
+zwasm serve      <component-file> [--addr host:port]   # WASI 0.3 wasi:http/service (ADR-0205 D4, #688)
 zwasm --version | -V
 zwasm --help | -h | help
 zwasm            (no subcommand)         # version + build-options banner

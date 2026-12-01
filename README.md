@@ -9,7 +9,7 @@ A spec-compliant WebAssembly runtime written in Zig.
 
 [![CI](https://github.com/zwasm/zwasm/actions/workflows/ci.yml/badge.svg)](https://github.com/zwasm/zwasm/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/zwasm/zwasm)](https://github.com/zwasm/zwasm/releases)
-[![Zig](https://img.shields.io/badge/Zig-0.17.0-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
+[![Zig](https://img.shields.io/badge/Zig-0.17.1-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
 [![WebAssembly 3.0](https://img.shields.io/badge/WebAssembly-3.0-654ff0?logo=webassembly&logoColor=white)](https://webassembly.org/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
@@ -97,7 +97,7 @@ out of scope for now (demand-driven).
 |--------------------------------------|---------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | WASI 0.1 (preview1)                  | ✅ functional, both engines | args / env / preopened dirs / clock / random / fd I/O with an enforced rights model, on the interpreter, the JIT and AOT. Measured against the official `WebAssembly/wasi-testsuite` preview1 corpus by a lane that blocks `ci-required`; `adapters/zwasm.py` is upstream, so a clean checkout of the suite re-derives the result against a stock binary |
 | WASI 0.2 (preview2, Component Model) | ✅ functional, default-ON | real `wasm32-wasip2` Rust / TinyGo components run end-to-end (fs, sockets incl. TCP listeners and the `wasi:http` client behind `--allow-network`, guest-defined resources); typed embedder API (introspection + `invokeTyped`); the Component Model spec corpus (incl. the official `assert_invalid` cases) is green in `test-all`; gated by `-Dwasi>=p2` (the default is `p3`), `-Dwasi=p1` opts out |
-| WASI 0.3 (preview3, native async)    | ✅ 0.3.0 full coverage, default-ON (`-Dwasi=p2` opts out) | all six WASI 0.3 proposals (0.3.0 released 2026-06-11; 0.3.1 and 0.3.2 change only the version strings, and zwasm accepts the Component Model `map` type and `implements` annotation a 0.3.1+ runtime must) — `cli` / `clocks` / `random` / `filesystem` / `sockets` / `http` — on the Component Model's native async (`stream<T>` / `future<T>`, waitable-sets; async-lifted exports in the callback form, a stackful async lift is declined). Sockets (TCP and UDP) and http (client and the exported `handler`) are served end-to-end. Official `wasm32-wasip3` corpus **45/45 green on all three supported OSes** (`@unstable` interfaces excluded, as upstream gates them); the lane reconciles that count against the vendored corpus |
+| WASI 0.3 (preview3, native async)    | ✅ 0.3.0 full coverage, default-ON (`-Dwasi=p2` opts out) | all six WASI 0.3 proposals (0.3.0 released 2026-06-11; 0.3.1 and 0.3.2 change only the version strings, and zwasm accepts the Component Model `map` type and `implements` annotation a 0.3.1+ runtime must) — `cli` / `clocks` / `random` / `filesystem` / `sockets` / `http` — on the Component Model's native async (`stream<T>` / `future<T>`, waitable-sets; async-lifted exports in the callback form, a stackful async lift is declined). Sockets (TCP and UDP) and http (client and the exported `handler`) are served end-to-end; `zwasm serve` answers HTTP/1.1 with a `wasi:http/service` component, one request at a time. Official `wasm32-wasip3` corpus: all 55 tests vendored, **55/55 green on all three supported OSes** (`@unstable` interfaces excluded, as upstream gates them); the lane reconciles that count against the vendored corpus |
 
 All three execution paths do full WASI I/O — the interpreter, the JIT
 (`--engine jit`), and AOT (`.cwasm`). The JIT additionally
@@ -236,7 +236,7 @@ zig build -Dtarget=x86_64-windows-gnu
 The link line that goes with `static-lib`, and what each of its flags is for,
 is in [`docs/tutorial.md`](docs/tutorial.md) §5.
 
-**You need Zig 0.17.0 and [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools)**
+**You need Zig 0.17.1 and [`wasm-tools`](https://github.com/bytecodealliance/wasm-tools)**
 (pinned in [`.github/versions.lock`](.github/versions.lock); the build
 generates `test/spec/spectest.wasm` with it). Multi-OS verification is handled
 automatically by CI on every pull request. The full development story
@@ -244,7 +244,7 @@ automatically by CI on every pull request. The full development story
 **[`docs/development.md`](docs/development.md)**; the contribution flow is in
 [`.github/CONTRIBUTING.md`](.github/CONTRIBUTING.md).
 
-Nix is optional: `nix develop` (or direnv) loads the pinned Zig 0.17.0
+Nix is optional: `nix develop` (or direnv) loads the pinned Zig 0.17.1
 and tool surface (`flake.nix`: hyperfine, wasm-tools, wasmtime, yq-go,
 lldb, nasm).
 
@@ -269,7 +269,7 @@ src/         Zig sources (parse/ validate/ ir/ runtime/ instruction/ feature/
              engine/ interp/ wasi/ api/ cli/ diagnostic/ support/ platform/)
 include/     Public C headers (wasm.h / wasi.h / zwasm.h)
 build.zig    Build script
-flake.nix    Nix dev shell pinned to Zig 0.17.0
+flake.nix    Nix dev shell pinned to Zig 0.17.1
 docs/        Tutorial + API reference + benchmarks
 .dev/        ROADMAP + handover + ADRs + lessons + setup notes
 .claude/     Claude Code settings, skills, rules (auto-loaded)

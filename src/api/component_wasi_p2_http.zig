@@ -32,6 +32,12 @@ pub const State = struct {
     in_bodies: std.ArrayList(IncomingBody) = .empty,
     /// One `taken` flag per future-trailers.
     trailers: std.ArrayList(bool) = .empty,
+    free: struct {
+        out_bodies: std.ArrayList(u32) = .empty,
+        futures: std.ArrayList(u32) = .empty,
+        in_bodies: std.ArrayList(u32) = .empty,
+        trailers: std.ArrayList(u32) = .empty,
+    } = .{},
 
     pub const OutgoingBody = struct {
         req_rep: u32,
@@ -61,6 +67,10 @@ pub const State = struct {
         for (self.in_bodies.items) |b| alloc.free(b.bytes);
         self.in_bodies.deinit(alloc);
         self.trailers.deinit(alloc);
+        self.free.out_bodies.deinit(alloc);
+        self.free.futures.deinit(alloc);
+        self.free.in_bodies.deinit(alloc);
+        self.free.trailers.deinit(alloc);
     }
 };
 
@@ -68,6 +78,7 @@ pub const State = struct {
 const EC_HTTP_REQUEST_DENIED: u8 = 15;
 const EC_HTTP_REQUEST_METHOD_INVALID: u8 = 18;
 const EC_HTTP_REQUEST_URI_INVALID: u8 = 19;
+const EC_HTTP_RESPONSE_CONTENT_CODING: u8 = 32;
 const EC_INTERNAL_ERROR: u8 = 38;
 
 fn rep(ctx: *WasiP2Ctx, rt: u32, handle: u32, len: usize) WasiP2Error!u32 {
@@ -76,11 +87,12 @@ fn rep(ctx: *WasiP2Ctx, rt: u32, handle: u32, len: usize) WasiP2Error!u32 {
     return r;
 }
 
-/// `error-code` at `at`: the disc, plus `internal-error`'s option<string>
-/// at +8 (the variant's payload offset).
+/// `error-code` at `at`: the disc, plus the option<string> of
+/// `internal-error` and `HTTP-response-content-coding` at +8 (the variant's
+/// payload offset).
 fn writeErrorCode(ctx: *WasiP2Ctx, mem: Memory, at: u32, ordinal: u8, msg: ?[]const u8) WasiP2Error!void {
     try mem.write(at, ordinal);
-    if (ordinal != EC_INTERNAL_ERROR) return;
+    if (ordinal != EC_INTERNAL_ERROR and ordinal != EC_HTTP_RESPONSE_CONTENT_CODING) return;
     const s = msg orelse return mem.write(at + 8, @as(u8, 0));
     const p = try ctx.reallocGuest(@intCast(s.len), 1);
     @memcpy(try mem.sliceAt(p, @intCast(s.len)), s);
@@ -178,8 +190,7 @@ fn http2OutgoingRequestNew(caller: *Caller, headers: u32) WasiP2Error!u32 {
     const headers_rep = try ctx.resources.rep(WasiP2Ctx.HTTP_FIELDS_RT, headers);
     (try ctxHttpFields(ctx, headers_rep)).immutable = true;
     _ = try ctx.resources.drop(WasiP2Ctx.HTTP_FIELDS_RT, headers);
-    const idx: u32 = @intCast(ctx.http_requests.items.len);
-    ctx.http_requests.append(ctx.alloc, .{ .headers_rep = headers_rep }) catch return WasiP2Error.OutOfMemory;
+    const idx = ctx.addHttpRequest(.{ .headers_rep = headers_rep }) catch return WasiP2Error.OutOfMemory;
     return ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, idx);
 }
 
@@ -194,8 +205,8 @@ fn http2OutgoingRequestBody(caller: *Caller, self: u32, retptr: u32) WasiP2Error
     const mem = try ctxMemory(caller);
     const req_rep = try rep(ctx, WasiP2Ctx.HTTP_REQUEST_RT, self, ctx.http_requests.items.len);
     if (findOutBody(ctx, req_rep) != null) return writeHandleResult(mem, retptr, null);
-    const idx: u32 = @intCast(ctx.http2.out_bodies.items.len);
-    ctx.http2.out_bodies.append(ctx.alloc, .{ .req_rep = req_rep }) catch return WasiP2Error.OutOfMemory;
+    const st = &ctx.http2;
+    const idx = ctx_mod.addSlot(State.OutgoingBody, ctx.alloc, &st.out_bodies, &st.free.out_bodies, .{ .req_rep = req_rep }) catch return WasiP2Error.OutOfMemory;
     try writeHandleResult(mem, retptr, try ctx.resources.new(WasiP2Ctx.HTTP2_OUTGOING_BODY_RT, idx));
 }
 
@@ -269,9 +280,7 @@ fn http2Handle(caller: *Caller, request: u32, opts_disc: u32, opts: u32, retptr:
         _ = try ctx.resources.drop(WasiP2Ctx.HTTP_REQOPTS_RT, opts);
     }
     // The result's payload sits at +8 (error-code has u64 cases).
-    // `httpExchange` sends `http://`: another scheme is refused, not sent in
-    // the clear.
-    const failed: ?u8 = if (req.authority == null or (req.scheme != null and req.scheme.? != .http))
+    const failed: ?u8 = if (req.authority == null or !ctx_mod.httpSendable(req))
         EC_HTTP_REQUEST_URI_INVALID
     else if (req.method == .other)
         EC_HTTP_REQUEST_METHOD_INVALID
@@ -280,8 +289,8 @@ fn http2Handle(caller: *Caller, request: u32, opts_disc: u32, opts: u32, retptr:
         try mem.write(retptr, @as(u8, 1));
         return writeErrorCode(ctx, mem, retptr + 8, ordinal, null);
     }
-    const idx: u32 = @intCast(ctx.http2.futures.items.len);
-    ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep }) catch return WasiP2Error.OutOfMemory;
+    const st = &ctx.http2;
+    const idx = ctx_mod.addSlot(State.FutureResponse, ctx.alloc, &st.futures, &st.free.futures, .{ .req_rep = req_rep }) catch return WasiP2Error.OutOfMemory;
     try mem.write(retptr, @as(u8, 0));
     try mem.write(retptr + 8, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, idx));
 }
@@ -324,19 +333,26 @@ fn http2FutureResponseGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!v
         }
         body = b.bytes.items;
     }
-    const ex = ctx_mod.httpExchange(ctx, req, body) catch |e| switch (e) {
+    const ex = ctx_mod.httpExchange(ctx, req, body, null) catch |e| switch (e) {
         error.HttpFailed => {
             try mem.write(retptr + 16, @as(u8, 1));
             return writeErrorCode(ctx, mem, retptr + 24, EC_INTERNAL_ERROR, null);
         },
+        error.HttpResponseContentCoding => {
+            try mem.write(retptr + 16, @as(u8, 1));
+            return writeErrorCode(ctx, mem, retptr + 24, EC_HTTP_RESPONSE_CONTENT_CODING, null);
+        },
         else => |oe| return oe,
     };
-    const resp_idx: u32 = @intCast(ctx.http_responses.items.len);
-    {
+    // 0.2 `future-trailers` answers none (#704 left it here).
+    if (ex.trailers) |t| ctx.alloc.free(t);
+    const resp_idx = blk: {
         errdefer ctx.alloc.free(ex.body);
-        ctx.http_responses.append(ctx.alloc, .{ .status = ex.status, .headers_rep = ex.headers_rep }) catch return WasiP2Error.OutOfMemory;
-        ctx.http2.in_bodies.append(ctx.alloc, .{ .resp_rep = resp_idx, .bytes = ex.body }) catch return WasiP2Error.OutOfMemory;
-    }
+        const i = ctx.addHttpResponse(.{ .status = ex.status, .headers_rep = ex.headers_rep }) catch return WasiP2Error.OutOfMemory;
+        const st = &ctx.http2;
+        _ = ctx_mod.addSlot(State.IncomingBody, ctx.alloc, &st.in_bodies, &st.free.in_bodies, .{ .resp_rep = i, .bytes = ex.body }) catch return WasiP2Error.OutOfMemory;
+        break :blk i;
+    };
     try mem.write(retptr + 16, @as(u8, 0));
     try mem.write(retptr + 24, try ctx.resources.new(WasiP2Ctx.HTTP_RESPONSE_RT, resp_idx));
 }
@@ -375,8 +391,8 @@ fn http2IncomingBodyFinish(caller: *Caller, this: u32) WasiP2Error!u32 {
     if (ctx.http2.in_bodies.items[r].stream_live) return WasiP2Error.Unreachable;
     _ = try ctx.resources.drop(WasiP2Ctx.HTTP2_INCOMING_BODY_RT, this);
     releaseInBody(ctx, r);
-    const idx: u32 = @intCast(ctx.http2.trailers.items.len);
-    ctx.http2.trailers.append(ctx.alloc, false) catch return WasiP2Error.OutOfMemory;
+    const st = &ctx.http2;
+    const idx = ctx_mod.addSlot(bool, ctx.alloc, &st.trailers, &st.free.trailers, false) catch return WasiP2Error.OutOfMemory;
     return ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_TRAILERS_RT, idx);
 }
 
@@ -387,8 +403,9 @@ fn releaseInBody(ctx: *WasiP2Ctx, r: u32) void {
     body.pos = 0;
 }
 
-/// `get() -> option<result<result<option<trailers>, error-code>>>`: the
-/// response never carries trailers, so `some(ok(ok(none)))`, then `some(err)`.
+/// `get() -> option<result<result<option<trailers>, error-code>>>`: 0.2
+/// does not surface a received trailer section, so `some(ok(ok(none)))`,
+/// then `some(err)`.
 fn http2FutureTrailersGet(caller: *Caller, self: u32, retptr: u32) WasiP2Error!void {
     const ctx = caller.data(WasiP2Ctx);
     const mem = try ctxMemory(caller);
@@ -505,7 +522,7 @@ const testing = std.testing;
 const wasi_host = @import("../wasi/host.zig");
 const Engine = @import("../zwasm/engine.zig").Engine;
 const p2 = @import("component_wasi_p2.zig");
-const EchoEndpoint = @import("component_http_echo.zig").EchoEndpoint;
+const HttpEndpoint = @import("component_http_echo.zig").HttpEndpoint;
 
 /// Run `test/component/wasip2_http/http-get.wasm` in `mode` and return its
 /// stdout. `serve` starts the echo endpoint; without it `HTTP_ENDPOINT`
@@ -535,11 +552,11 @@ fn runHttpGuestOutcome(mode: []const u8, allow_network: bool, serve: bool, inspe
     defer host.deinit();
     host.io = io;
     host.allow_network = allow_network;
-    var endpoint: ?*EchoEndpoint = null;
+    var endpoint: ?*HttpEndpoint = null;
     defer if (endpoint) |e| e.stop();
     var addr_buf: [32]u8 = undefined;
     const addr = if (serve) blk: {
-        endpoint = try EchoEndpoint.start(io);
+        endpoint = try HttpEndpoint.start(io, null);
         break :blk try std.mem.print(&addr_buf, "127.0.0.1:{d}", .{endpoint.?.port});
     } else "127.0.0.1:9";
     try host.setEnvs(&.{"HTTP_ENDPOINT"}, &.{addr});
@@ -629,4 +646,247 @@ test "wasi:http@0.2: an abandoned upload or an unconsumed response frees its bod
     defer testing.allocator.free(r.out);
     try testing.expectEqual(@as(?anyerror, null), r.err);
     try testing.expectEqualStrings("status: 200\n", r.out);
+}
+
+test "wasi:http@0.2: a response's trailer section is freed, since future-trailers answers none (#704)" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = threaded.io();
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+
+    const ep = try RawEndpoint.start(host.io.?, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n7\r\npayload\r\n0\r\nx-checksum: abc123\r\n\r\n");
+    defer ep.destroy();
+    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
+    try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
+    try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, 0), 0);
+    ep.stop();
+    const mem = try ctx.memory();
+    // some(ok(ok(response))): the exchange ran; the testing allocator holds
+    // the section to account at deinit.
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 0), try mem.read(u8, 8), try mem.read(u8, 16) });
+}
+
+test "wasi:http@0.2: a 3xx reaches the guest as the response, and the host sends no second request (#711)" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    const io = threaded.io();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    var away_buf: [64]u8 = undefined;
+    const away = try std.mem.print(&away_buf, "https://127.0.0.1:{d}/", .{try HttpEndpoint.reserveClosedPort(io)});
+    const Case = struct { status: u16, location: []const u8, body: []const u8 };
+    const cases = [_]Case{
+        .{ .status = 301, .location = away, .body = "moved" },
+        .{ .status = 302, .location = away, .body = "moved" },
+        .{ .status = 303, .location = away, .body = "moved" },
+        .{ .status = 307, .location = away, .body = "moved" },
+        .{ .status = 308, .location = away, .body = "moved" },
+        // Back to the endpoint itself, where a second request would land.
+        .{ .status = 302, .location = "/again", .body = "moved" },
+        .{ .status = 304, .location = away, .body = "" },
+    };
+    for (cases) |c| {
+        var resp_buf: [256]u8 = undefined;
+        const response = try std.mem.print(&resp_buf, "HTTP/1.1 {d} Redirect\r\nLocation: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ c.status, c.location, c.body.len, c.body });
+        const ep = try RawEndpoint.start(io, response);
+        defer ep.destroy();
+        const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
+        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
+        try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, @intCast(ctx.http2.futures.items.len - 1)), 0);
+        ep.stop();
+
+        try testing.expectEqual(@as(u32, 1), ep.connections);
+        try testing.expect(std.mem.startsWith(u8, ep.request(), "GET / HTTP/1.1\r\n"));
+        try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 0), try mem.read(u8, 8), try mem.read(u8, 16) });
+        const resp_rep = try ctx.resources.rep(WasiP2Ctx.HTTP_RESPONSE_RT, try mem.read(u32, 24));
+        const resp = ctx.http_responses.items[resp_rep];
+        try testing.expectEqual(c.status, resp.status);
+        var values: std.ArrayList([]const u8) = .empty;
+        defer values.deinit(testing.allocator);
+        try ctx.http_fields.items[resp.headers_rep].get(&values, testing.allocator, "location");
+        try testing.expectEqual(@as(usize, 1), values.items.len);
+        try testing.expectEqualStrings(c.location, values.items[0]);
+        const body = for (ctx.http2.in_bodies.items) |b| {
+            if (b.resp_rep == resp_rep) break b.bytes;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(c.body, body);
+    }
+}
+
+test "wasi:http@0.2: the request on the wire carries host and the guest's headers, each once, and none of the client's own (#711)" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    const io = threaded.io();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    const Case = struct { headers: []const [2][]const u8, wire: []const u8 };
+    const cases = [_]Case{
+        .{ .headers = &.{}, .wire = "" },
+        .{ .headers = &.{ .{ "user-agent", "guest-ua" }, .{ "accept-encoding", "br" } }, .wire = "user-agent: guest-ua\r\naccept-encoding: br\r\n" },
+    };
+    for (cases) |c| {
+        const ep = try RawEndpoint.start(io, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        defer ep.destroy();
+        var fields: p3http.HttpFields = .{};
+        for (c.headers) |h| try fields.appendPair(ctx.alloc, h[0], h[1]);
+        const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(fields), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
+        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
+        try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, @intCast(ctx.http2.futures.items.len - 1)), 0);
+        ep.stop();
+
+        try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 0), try mem.read(u8, 8), try mem.read(u8, 16) });
+        var want_buf: [256]u8 = undefined;
+        try testing.expectEqualStrings(try std.mem.print(&want_buf, "GET / HTTP/1.1\r\nhost: 127.0.0.1:{d}\r\n{s}\r\n", .{ ep.port, c.wire }), ep.request());
+    }
+}
+
+test "wasi:http@0.2: a response std would decode reaches the guest undecoded, one std cannot parse fails, and neither waits for the peer to close (#738)" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    const io = threaded.io();
+    host.io = io;
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    // `coding` set: the response reaches the guest; else it fails with `code`.
+    const Case = struct { head: []const u8, coding: ?[]const u8 = null, code: u8 = 0 };
+    const cases = [_]Case{
+        .{ .head = "Content-Encoding: zstd\r\n", .coding = "zstd" },
+        .{ .head = "Content-Encoding: compress\r\n", .coding = "compress" },
+        .{ .head = "Content-Encoding: br\r\n", .code = EC_HTTP_RESPONSE_CONTENT_CODING },
+        .{ .head = ": x\r\n", .code = EC_INTERNAL_ERROR },
+    };
+    for (cases) |c| {
+        var resp_buf: [128]u8 = undefined;
+        const response = try std.mem.print(&resp_buf, "HTTP/1.1 200 OK\r\n{s}Content-Length: 2\r\n\r\nhi", .{c.head});
+        const ep = try RawEndpoint.startHolding(io, response);
+        defer ep.destroy();
+        const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .scheme = .http, .authority = try ctx.alloc.print("127.0.0.1:{d}", .{ep.port}) });
+        try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
+        // The payload's option disc, so a get that leaves it reads as some.
+        try mem.write(32, @as(u8, 0xff));
+        try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, @intCast(ctx.http2.futures.items.len - 1)), 0);
+        ep.stop();
+
+        try testing.expect(!ep.held_out);
+        const coding = c.coding orelse {
+            // some(ok(err(code(none)))).
+            try testing.expectEqualSlices(u8, &.{ 1, 0, 1, c.code, 0 }, &.{ try mem.read(u8, 0), try mem.read(u8, 8), try mem.read(u8, 16), try mem.read(u8, 24), try mem.read(u8, 32) });
+            continue;
+        };
+        try testing.expectEqualSlices(u8, &.{ 1, 0, 0 }, &.{ try mem.read(u8, 0), try mem.read(u8, 8), try mem.read(u8, 16) });
+        const resp_rep = try ctx.resources.rep(WasiP2Ctx.HTTP_RESPONSE_RT, try mem.read(u32, 24));
+        const resp = ctx.http_responses.items[resp_rep];
+        var values: std.ArrayList([]const u8) = .empty;
+        defer values.deinit(testing.allocator);
+        try ctx.http_fields.items[resp.headers_rep].get(&values, testing.allocator, "content-encoding");
+        try testing.expectEqual(@as(usize, 1), values.items.len);
+        try testing.expectEqualStrings(coding, values.items[0]);
+        const body = for (ctx.http2.in_bodies.items) |b| {
+            if (b.resp_rep == resp_rep) break b.bytes;
+        } else return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("hi", body);
+    }
+}
+
+test "wasi:http@0.2: a request with no scheme is refused at handle, and is not sent by a get that skips handle" {
+    const RawEndpoint = @import("component_http_echo.zig").RawEndpoint;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var host = try wasi_host.Host.init(testing.allocator);
+    defer host.deinit();
+    host.io = threaded.io();
+    host.allow_network = true;
+    var ctx = try WasiP2Ctx.init(testing.allocator, &host);
+    defer ctx.deinit();
+    var eng = try Engine.init(testing.allocator, .{});
+    defer eng.deinit();
+    var mod = try eng.compile("\x00asm\x01\x00\x00\x00\x05\x03\x01\x00\x01\x07\x0a\x01\x06memory\x02\x00");
+    defer mod.deinit();
+    var lk = eng.linker();
+    defer lk.deinit();
+    var inst = try lk.instantiate(&mod, .{});
+    defer inst.deinit();
+    ctx.mem_instance = &inst;
+    var caller: Caller = .{ .rt = inst.handle.runtime.?, .host_data = &ctx };
+    const mem = try ctx.memory();
+
+    const ep = try RawEndpoint.start(host.io.?, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    defer ep.destroy();
+    const authority = "127.0.0.1:{d}";
+    const handled = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .authority = try ctx.alloc.print(authority, .{ep.port}) });
+    try http2Handle(&caller, try ctx.resources.new(WasiP2Ctx.HTTP_REQUEST_RT, handled), 0, 0, 0);
+    try testing.expectEqualSlices(u8, &.{ 1, EC_HTTP_REQUEST_URI_INVALID }, &.{ try mem.read(u8, 0), try mem.read(u8, 8) });
+
+    const req_rep = try ctx.addHttpRequest(.{ .headers_rep = try ctx.addHttpFields(.{}), .authority = try ctx.alloc.print(authority, .{ep.port}) });
+    try ctx.http2.futures.append(ctx.alloc, .{ .req_rep = req_rep });
+    try http2FutureResponseGet(&caller, try ctx.resources.new(WasiP2Ctx.HTTP2_FUTURE_RESPONSE_RT, 0), 64);
+    ep.stop();
+    // some(ok(err(internal-error))), and nothing reached the endpoint.
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 1, EC_INTERNAL_ERROR }, &.{ try mem.read(u8, 64), try mem.read(u8, 72), try mem.read(u8, 80), try mem.read(u8, 88) });
+    try testing.expectEqualStrings("", ep.request());
 }

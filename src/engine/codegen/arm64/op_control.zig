@@ -53,10 +53,27 @@ const Error = ctx_mod.Error;
 /// ≤ 4. 8 is generous and keeps the Label struct compact.
 const merge_top_vregs_cap: u8 = 8;
 
-// Merge-MOV + ParallelMove helpers extracted to
-// `op_control_merge_mov.zig` per ADR-0093. Cross-file references
-// use `merge_mov.X` syntax.
+// Merge-move helpers extracted to `op_control_merge_mov.zig` per
+// ADR-0093. Cross-file references use `merge_mov.X` syntax.
 const merge_mov = @import("op_control_merge_mov.zig");
+
+/// The registers the back-edge poll writes.
+pub const poll_scratch = [_]inst.Xn{ 16, 17 };
+
+pub fn pollWrites(r: inst.Xn) bool {
+    return std.mem.findScalar(inst.Xn, &poll_scratch, r) != null;
+}
+
+comptime {
+    for (abi.allocatable_gprs ++ abi.spill_stage_gprs) |r| {
+        if (pollWrites(r)) @compileError("the back-edge poll writes a pool or spill-stage register");
+    }
+}
+
+comptime {
+    // A label's values are one `emitMergeMoves` set.
+    std.debug.assert(merge_top_vregs_cap <= @import("../shared/parallel_move.zig").cap);
+}
 
 /// `block` — push a forward-resolving label frame.
 pub fn emitBlock(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
@@ -175,7 +192,9 @@ pub fn marshalFunctionReturn(ctx: *EmitCtx) Error!void {
     for (ctx.func.sig.results, 0..) |result_kind, i| {
         const src_vreg = ctx.pushed_vregs.items[result_base + i];
         if (src_vreg >= ctx.alloc.slots.len) {
-            // D-093: dead-fall-through placeholder; skip.
+            // D-093: a result vreg with no slot entry. The `.end` pad
+            // that produced one mints a real vreg since #399; the guard
+            // stays.
             switch (result_kind) {
                 .i32, .i64, .ref => n_gpr += 1,
                 .f32, .f64, .v128 => n_fp += 1,
@@ -224,15 +243,27 @@ pub fn marshalFunctionReturn(ctx: *EmitCtx) Error!void {
 /// backward branch (to a `loop` header) so the host flag is checked every
 /// iteration — the prologue poll alone misses a tight `(loop)` with no calls.
 /// `LDR X16←interrupt_ptr; CBZ +4 (skip when null); LDR W17←[X16]; CMP W17,WZR;
-/// B.NE → back_edge_interrupt_fixups`. X16/X17 = IP0/IP1 caller-saved scratch,
-/// free at a control-flow boundary; CMP+B.NE (not CBNZ) per the EmitCindStub
+/// B.NE → back_edge_interrupt_fixups`. CMP+B.NE (not CBNZ) per the EmitCindStub
 /// patcher; the CMP's flags don't disturb a following CBNZ (compare-and-branch
 /// on a register, not NZCV).
-fn emitBackEdgeInterruptPoll(ctx: *EmitCtx) Error!void {
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(16, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbz(16, 4));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(17, 16, 0));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(17, 31));
+///
+/// The poll writes `poll_scratch` (X16/X17 = IP0/IP1), which no vreg lives in.
+/// `read_after` names a register the caller reads after the poll (a branch
+/// condition it has not tested yet); a poll that would write it is refused.
+/// `branchOnReg` reads a condition held in one of them before it polls.
+pub fn emitBackEdgeInterruptPoll(ctx: *EmitCtx, read_after: ?inst.Xn) Error!void {
+    if (read_after) |r| {
+        if (pollWrites(r)) {
+            dbg.print("codegen", "arm64/op_control: the back-edge poll would write X{d}, read after it\n", .{r});
+            return Error.UnsupportedOp;
+        }
+    }
+    const a = poll_scratch[0];
+    const b = poll_scratch[1];
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(a, abi.runtime_ptr_save_gpr, jit_abi.interrupt_ptr_off));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbz(a, 4));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(b, a, 0));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegW(b, 31));
     const fixup_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0));
     try ctx.back_edge_interrupt_fixups.append(ctx.allocator, fixup_at);
@@ -241,12 +272,12 @@ fn emitBackEdgeInterruptPoll(ctx: *EmitCtx) Error!void {
     // CBZ W16, +6 (unmetered); LDR X17 ← fuel_cell; SUB X17, #1; STR X17;
     // CMP X17, XZR; B.MI → back_edge_fuel_fixups` (code 17, POST-frame stub).
     // 7 instrs / 28 bytes; total back-edge poll block = 48 bytes.
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(16, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(16, 6));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encSubImm12(17, 17, 1));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encStrImm(17, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
-    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(17, 31));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImmW(a, abi.runtime_ptr_save_gpr, jit_abi.fuel_metered_off));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(a, 6));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encLdrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encSubImm12(b, b, 1));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encStrImm(b, abi.runtime_ptr_save_gpr, jit_abi.fuel_cell_off));
+    try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCmpRegX(b, 31));
     const fuel_fixup_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.mi, 0));
     try ctx.back_edge_fuel_fixups.append(ctx.allocator, fuel_fixup_at);
@@ -280,23 +311,14 @@ pub fn emitBr(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         const param_arity = ctx.labels.items[tgt_idx].param_arity;
         if (param_arity > 0 and ctx.pushed_vregs.items.len >= param_arity) {
             const base = ctx.pushed_vregs.items.len - param_arity;
-            var i: u32 = 0;
-            while (i < param_arity) : (i += 1) {
-                const src_vreg = ctx.pushed_vregs.items[base + i];
-                const dst_vreg = ctx.labels.items[tgt_idx].param_top_vregs[i];
-                if (src_vreg != dst_vreg) {
-                    try merge_mov.emitMergeMov(ctx, src_vreg, dst_vreg, 1, 0);
-                }
-            }
+            try merge_mov.emitMergeMoves(ctx, ctx.pushed_vregs.items[base..][0..param_arity], ctx.labels.items[tgt_idx].param_top_vregs[0..param_arity], null);
         }
         // D-314 — back-edge poll before the unconditional backward B (an
         // infinite `(loop (br 0))` is caught here, the prologue poll can't).
-        try emitBackEdgeInterruptPoll(ctx);
+        try emitBackEdgeInterruptPoll(ctx, null);
         const fixup_at: u32 = @intCast(ctx.buf.items.len);
         const tgt_byte = ctx.labels.items[tgt_idx].target_byte_offset;
-        const disp_words: i32 = @as(i32, @intCast(tgt_byte)) -
-            @as(i32, @intCast(fixup_at));
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(@divExact(disp_words, 4)));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(try gpr.rel(i26, fixup_at, tgt_byte)));
         return;
     }
     // Forward branch (block / if_then with br inside / else_open).
@@ -304,7 +326,7 @@ pub fn emitBr(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     // br captures top arity vregs as merge target (no MOV); a
     // SUBSEQUENT br emits MOVs from current top → merge regs so
     // both paths converge on the same physical regs.
-    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx);
+    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
     const fixup_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
     try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = fixup_at, .kind = .b_uncond });
@@ -321,12 +343,14 @@ pub fn emitBrIf(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
     try branchOnReg(ctx, ins, wn);
 }
 
-/// Conditional-branch-to-label body shared by `br_if` and `br_on_cast`:
-/// branch to the label at `ins.payload` depth when `wn != 0`. Five cases —
-/// conditional function-return (depth == labels.len), loop+param, loop-direct,
-/// forward block-with-captured-merge, forward simple. The caller supplies the
-/// condition already loaded in `wn`: `br_if` pops the operand; `br_on_cast`
-/// passes the `jitGcRefTest` result (and `br_on_cast_fail` inverts it first).
+/// Conditional-branch-to-label body shared by `br_if`, `br_on_null` and
+/// `br_on_cast`: branch to the label at `ins.payload` depth when `wn != 0`.
+/// Five cases — conditional function-return (depth == labels.len), loop that
+/// reads its condition first (params to move, or a condition the poll
+/// writes), loop-direct, forward block-with-captured-merge, forward simple.
+/// The caller supplies the condition already loaded in `wn`: `br_if` pops the
+/// operand; `br_on_null` passes its null flag; `br_on_cast` passes the
+/// `jitGcRefTest` result (and `br_on_cast_fail` inverts it first).
 pub fn branchOnReg(ctx: *EmitCtx, ins: *const ZirInstr, wn: inst.Xn) Error!void {
     if (ins.payload == ctx.labels.items.len) {
         // Conditional return: CBZ cond, skip ; marshal ; B
@@ -340,79 +364,76 @@ pub fn branchOnReg(ctx: *EmitCtx, ins: *const ZirInstr, wn: inst.Xn) Error!void 
         // Patch the CBZ to skip past the B (i.e. land at the
         // current buf end — the next instruction).
         const skip_byte: u32 = @intCast(ctx.buf.items.len);
-        const cbz_disp_words: i19 = @intCast(@divExact(@as(i32, @intCast(skip_byte)) - @as(i32, @intCast(cbz_at)), 4));
+        const cbz_disp_words = try gpr.rel(i19, cbz_at, skip_byte);
         std.mem.writeInt(u32, ctx.buf.items[cbz_at..][0..4], inst.encCbzW(wn, cbz_disp_words), .little);
         return;
     }
     if (ins.payload > ctx.labels.items.len) return Error.UnsupportedOp;
     const tgt_idx = ctx.labels.items.len - 1 - ins.payload;
     if (ctx.labels.items[tgt_idx].kind == .loop) {
-        // D-099: loop with params — MOVs must run only when
-        // cond ≠ 0 (= when the back-branch is taken). Without
-        // params, fall through to the simpler CBNZ-direct shape
-        // since no MOVs are needed.
+        // D-099: loop with params — MOVs must run only when cond ≠ 0 (= when
+        // the back-branch is taken), so the condition is read first:
+        //   CBZ wn, skip ; moves ; poll ; B header ; skip:
+        // A condition in a register the poll writes (`br_on_null` passes
+        // X16) is read first the same way. `wn` is not read after the CBZ:
+        // the moves and the poll may write it.
         const param_arity = ctx.labels.items[tgt_idx].param_arity;
-        if (param_arity > 0 and ctx.pushed_vregs.items.len >= param_arity) {
+        const carries = param_arity > 0 and ctx.pushed_vregs.items.len >= param_arity;
+        if (carries or pollWrites(wn)) {
             const cbz_at: u32 = @intCast(ctx.buf.items.len);
             try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(wn, 0));
-            const base = ctx.pushed_vregs.items.len - param_arity;
-            var i: u32 = 0;
-            while (i < param_arity) : (i += 1) {
-                const src_vreg = ctx.pushed_vregs.items[base + i];
-                const dst_vreg = ctx.labels.items[tgt_idx].param_top_vregs[i];
-                if (src_vreg != dst_vreg) {
-                    try merge_mov.emitMergeMov(ctx, src_vreg, dst_vreg, 1, 0);
-                }
+            if (carries) {
+                const base = ctx.pushed_vregs.items.len - param_arity;
+                try merge_mov.emitMergeMoves(ctx, ctx.pushed_vregs.items[base..][0..param_arity], ctx.labels.items[tgt_idx].param_top_vregs[0..param_arity], null);
             }
             // D-314 — back-edge poll runs only when the branch is TAKEN
             // (inside the cond≠0 region), before the backward B.
-            try emitBackEdgeInterruptPoll(ctx);
+            try emitBackEdgeInterruptPoll(ctx, null);
             const b_at: u32 = @intCast(ctx.buf.items.len);
             const tgt_byte = ctx.labels.items[tgt_idx].target_byte_offset;
-            const disp_words: i32 = @as(i32, @intCast(tgt_byte)) -
-                @as(i32, @intCast(b_at));
-            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(@divExact(disp_words, 4)));
+            try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(try gpr.rel(i26, b_at, tgt_byte)));
             // Patch CBZ to skip past the MOVs + B.
             const skip_byte: u32 = @intCast(ctx.buf.items.len);
-            const cbz_disp_words: i19 = @intCast(@divExact(@as(i32, @intCast(skip_byte)) - @as(i32, @intCast(cbz_at)), 4));
+            const cbz_disp_words = try gpr.rel(i19, cbz_at, skip_byte);
             std.mem.writeInt(u32, ctx.buf.items[cbz_at..][0..4], inst.encCbzW(wn, cbz_disp_words), .little);
             return;
         }
         // D-314 — back-edge poll before the conditional backward CBNZ. Runs
         // each iteration check (one harmless extra poll on the exit pass).
-        try emitBackEdgeInterruptPoll(ctx);
+        try emitBackEdgeInterruptPoll(ctx, wn);
         const fixup_at: u32 = @intCast(ctx.buf.items.len);
         const tgt_byte = ctx.labels.items[tgt_idx].target_byte_offset;
-        const disp_words: i32 = @as(i32, @intCast(tgt_byte)) -
-            @as(i32, @intCast(fixup_at));
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbnzW(wn, @divExact(disp_words, 4)));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbnzW(wn, try gpr.rel(i19, fixup_at, tgt_byte)));
         return;
     }
-    // Forward branch. D-093: for `.block` with merge already
+    // Forward branch. D-093: for a block or `if` with merge already
     // captured, MOVs must run only when cond ≠ 0. Wrap the MOVs +
     // B inside a CBZ-skip sequence so the fall-through path
-    // (cond == 0) bypasses both. First br_if to a block (capture
-    // path, no MOV) still uses the canonical CBNZ-forward shape.
+    // (cond == 0) bypasses both — it may still read the merge vreg's
+    // value. First br_if to the frame (capture path, no MOV) still
+    // uses the canonical CBNZ-forward shape.
+    const tgt_kind = ctx.labels.items[tgt_idx].kind;
     const tgt_is_block_with_capture =
-        ctx.labels.items[tgt_idx].kind == .block and
+        (tgt_kind == .block or tgt_kind == .if_then or tgt_kind == .else_open) and
         ctx.labels.items[tgt_idx].result_arity > 0 and
         ctx.labels.items[tgt_idx].merge_captured;
     if (tgt_is_block_with_capture) {
         const cbz_at: u32 = @intCast(ctx.buf.items.len);
+        // `wn` is read by this CBZ and not after: the moves may write it.
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbzW(wn, 0));
-        _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx);
+        _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
         const b_at: u32 = @intCast(ctx.buf.items.len);
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
         try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = b_at, .kind = .b_uncond });
         const skip_byte: u32 = @intCast(ctx.buf.items.len);
-        const cbz_disp_words: i19 = @intCast(@divExact(@as(i32, @intCast(skip_byte)) - @as(i32, @intCast(cbz_at)), 4));
+        const cbz_disp_words = try gpr.rel(i19, cbz_at, skip_byte);
         std.mem.writeInt(u32, ctx.buf.items[cbz_at..][0..4], inst.encCbzW(wn, cbz_disp_words), .little);
         return;
     }
-    // First br_if to a .block: capture merge target (no MOV).
-    // Other forward kinds (if_then with br inside, else_open):
-    // unchanged — no merge mechanism applies.
-    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx);
+    // First br_if to a block or `if` with results: capture the merge
+    // target (no MOV). A frame with no results captures nothing. The CBNZ
+    // below still reads `wn`, so a move here would be refused.
+    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, wn);
     const fixup_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encCbnzW(wn, 0));
     try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = fixup_at, .kind = .cbnz_w });
@@ -445,14 +466,7 @@ fn emitBranchToDepth(ctx: *EmitCtx, depth: u32) Error!void {
         const param_arity = ctx.labels.items[tgt_idx].param_arity;
         if (param_arity > 0 and ctx.pushed_vregs.items.len >= param_arity) {
             const base = ctx.pushed_vregs.items.len - param_arity;
-            var i: u32 = 0;
-            while (i < param_arity) : (i += 1) {
-                const src_vreg = ctx.pushed_vregs.items[base + i];
-                const dst_vreg = ctx.labels.items[tgt_idx].param_top_vregs[i];
-                if (src_vreg != dst_vreg) {
-                    try merge_mov.emitMergeMov(ctx, src_vreg, dst_vreg, 1, 0);
-                }
-            }
+            try merge_mov.emitMergeMoves(ctx, ctx.pushed_vregs.items[base..][0..param_arity], ctx.labels.items[tgt_idx].param_top_vregs[0..param_arity], null);
         }
         // D-314 — back-edge poll before the backward B (a br_table whose
         // taken case/default is a loop header is a back edge too; without
@@ -460,12 +474,10 @@ fn emitBranchToDepth(ctx: *EmitCtx, depth: u32) Error!void {
         // the per-case B.NE-skipped body; the poll's CMP clobbers NZCV but
         // the next case re-CMPs, and X16/X17 never hold the br_table index
         // (allocatable pool + X14/X15 stages only).
-        try emitBackEdgeInterruptPoll(ctx);
+        try emitBackEdgeInterruptPoll(ctx, null);
         const fixup_at: u32 = @intCast(ctx.buf.items.len);
         const tgt_byte = ctx.labels.items[tgt_idx].target_byte_offset;
-        const disp_words: i32 = @as(i32, @intCast(tgt_byte)) -
-            @as(i32, @intCast(fixup_at));
-        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(@divExact(disp_words, 4)));
+        try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(try gpr.rel(i26, fixup_at, tgt_byte)));
         return;
     }
     // D-093: forward branch — same block-merge mechanism
@@ -475,7 +487,7 @@ fn emitBranchToDepth(ctx: *EmitCtx, depth: u32) Error!void {
     // fixup. br_table dispatches multiple cases through this
     // helper; per-case CMP+B.NE-skip in emitBrTable is patched
     // with variable disp to cover the MOVs + B span.
-    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx);
+    _ = try merge_mov.captureOrEmitBlockMergeMov(ctx, tgt_idx, null);
     const fixup_at: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
     try ctx.labels.items[tgt_idx].pending.append(ctx.allocator, .{ .byte_offset = fixup_at, .kind = .b_uncond });
@@ -529,7 +541,7 @@ pub fn emitBrTable(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
         try gpr.writeU32(ctx.allocator, ctx.buf, inst.encBCond(.ne, 0));
         try emitBranchToDepth(ctx, targets[start + i]);
         const after: u32 = @intCast(ctx.buf.items.len);
-        const disp_words: i19 = @intCast(@divExact(@as(i32, @intCast(after)) - @as(i32, @intCast(bne_at)), 4));
+        const disp_words = try gpr.rel(i19, bne_at, after);
         std.mem.writeInt(u32, ctx.buf.items[bne_at..][0..4], inst.encBCond(.ne, disp_words), .little);
     }
     try emitBranchToDepth(ctx, targets[start + count]);
@@ -569,11 +581,14 @@ pub fn emitIf(ctx: *EmitCtx, ins: *const ZirInstr) Error!void {
             param_top_vregs[i] = ctx.pushed_vregs.items[base + i];
         }
     }
+    const params_are_merge = zir.ifParamsAreMerge(ctx.func, ins.*);
     try ctx.labels.append(ctx.allocator, .{
         .kind = .if_then,
         .target_byte_offset = 0,
         .pending = .empty,
         .if_skip_byte = skip_byte,
+        .merge_top_vregs = if (params_are_merge) param_top_vregs else undefined,
+        .merge_captured = params_are_merge,
         .result_arity = ar.results,
         .param_arity = ar.params,
         // D-093: entry_stack_depth measured AFTER popping
@@ -598,37 +613,45 @@ pub fn emitElse(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
     }
     const lbl_idx = ctx.labels.items.len - 1;
     const arity: u32 = ctx.labels.items[lbl_idx].result_arity;
-    if (arity > 0 and ctx.pushed_vregs.items.len >= arity) {
+    const frame_base: usize = @as(usize, ctx.labels.items[lbl_idx].entry_stack_depth) -| @as(usize, ctx.labels.items[lbl_idx].param_arity);
+    // The then arm's results reach the `end` only if the arm does. A dead
+    // then arm (`ctx.arm_dead`: it ended in a terminator) left values of any
+    // type and count, none of them its results, so it names no merge (#739).
+    // A live one left exactly its results on top: the first edge into the
+    // `end` names the merge vregs, so they are captured here unless a `br` to
+    // this `if` already did, and then the results move into those. Mirror of
+    // x86_64 and of liveness's `.else`.
+    if (arity > 0 and !ctx.arm_dead) {
+        if (ctx.pushed_vregs.items.len < frame_base + arity) return Error.UnsupportedOp;
         const base = ctx.pushed_vregs.items.len - arity;
-        var i: u32 = 0;
-        while (i < arity) : (i += 1) {
-            ctx.labels.items[lbl_idx].merge_top_vregs[i] = ctx.pushed_vregs.items[base + i];
+        if (!ctx.labels.items[lbl_idx].merge_captured) {
+            var i: u32 = 0;
+            while (i < arity) : (i += 1) {
+                ctx.labels.items[lbl_idx].merge_top_vregs[i] = ctx.pushed_vregs.items[base + i];
+            }
+            ctx.labels.items[lbl_idx].merge_captured = true;
+        } else {
+            try merge_mov.emitMergeMoves(ctx, ctx.pushed_vregs.items[base..][0..arity], ctx.labels.items[lbl_idx].merge_top_vregs[0..arity], null);
         }
-        ctx.labels.items[lbl_idx].merge_captured = true;
     }
     const b_byte: u32 = @intCast(ctx.buf.items.len);
     try gpr.writeU32(ctx.allocator, ctx.buf, inst.encB(0));
     const else_start: u32 = @intCast(ctx.buf.items.len);
     const lbl = &ctx.labels.items[lbl_idx];
-    // D-093 — restore else-arm operand-stack shape. Wasm
-    // spec §3.4.4: the else-arm starts with the if-frame's param
-    // types pushed back onto the stack (same view the then-arm
-    // had at entry). Truncate to `entry_stack_depth - param_arity`
-    // (= state BEFORE params were placed), then push the captured
-    // `param_top_vregs` back.
-    if (lbl.param_arity > 0) {
-        const entry_base: usize = @as(usize, lbl.entry_stack_depth) -| @as(usize, lbl.param_arity);
-        if (ctx.pushed_vregs.items.len > entry_base) {
-            ctx.pushed_vregs.shrinkRetainingCapacity(entry_base);
-        }
-        while (ctx.pushed_vregs.items.len < entry_base) {
-            // Defensive — should not fire (validator guarantees
-            // the operand-stack depth at .else matches the
-            // entry-base + result_arity shape); padding here
-            // preserves the entry-base invariant if a future
-            // validator change drifts.
-            try ctx.pushed_vregs.append(ctx.allocator, lbl.param_top_vregs[0]);
-        }
+    // D-093 — Wasm spec §3.4.4: the else arm starts from the frame's base
+    // with the params pushed back (the same view the then arm had at entry);
+    // the then arm's values are not on its stack (the merge vregs live in
+    // `merge_top_vregs`). Mirror of liveness's `.else`.
+    if (ctx.pushed_vregs.items.len > frame_base) {
+        ctx.pushed_vregs.shrinkRetainingCapacity(frame_base);
+    }
+    while (lbl.param_arity > 0 and ctx.pushed_vregs.items.len < frame_base) {
+        // Defensive — should not fire (validator guarantees the
+        // operand-stack depth at .else); padding preserves the
+        // base invariant if a future validator change drifts.
+        try ctx.pushed_vregs.append(ctx.allocator, lbl.param_top_vregs[0]);
+    }
+    {
         var i: u32 = 0;
         while (i < lbl.param_arity) : (i += 1) {
             try ctx.pushed_vregs.append(ctx.allocator, lbl.param_top_vregs[i]);
@@ -641,11 +664,9 @@ pub fn emitElse(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
     // that case the if itself never emitted bytes, so the
     // skip-patch step is a no-op.
     if (lbl.if_skip_byte) |skip_byte| {
-        const skip_disp: i32 = @as(i32, @intCast(else_start)) -
-            @as(i32, @intCast(skip_byte));
         const orig_cbz = std.mem.readInt(u32, ctx.buf.items[skip_byte..][0..4], .little);
         const cbz_rt: inst.Xn = @intCast(orig_cbz & 0x1F);
-        const new_cbz = inst.encCbzW(cbz_rt, @divExact(skip_disp, 4));
+        const new_cbz = inst.encCbzW(cbz_rt, try gpr.rel(i19, skip_byte, else_start));
         std.mem.writeInt(u32, ctx.buf.items[skip_byte..][0..4], new_cbz, .little);
     }
     lbl.if_skip_byte = null;
@@ -661,6 +682,13 @@ pub fn emitElse(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
 pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
     var lbl = ctx.labels.pop().?;
     defer lbl.pending.deinit(ctx.allocator);
+    // `ctx.arm_dead`: the arm this `end` closes ended in a terminator
+    // (`zir.armDeadAt`), so whatever it left is not the frame's results.
+    // `resolved`: an arm below placed the results itself (merge vregs or an
+    // `if`'s params); otherwise a dead arm's leftovers are dropped and the
+    // results minted at the bottom. Mirror of x86_64 and of liveness's `.end`.
+    const arm_dead = ctx.arm_dead;
+    var resolved = false;
 
     // D-027 fix extended to Wasm 2.0 multi-value
     // (D-035): when an else_open frame carries a
@@ -682,6 +710,7 @@ pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
     // consumers read from a stable vreg regardless of which path
     // ran at runtime.
     if (lbl.kind == .block and lbl.merge_captured and lbl.result_arity > 0) {
+        resolved = true;
         const arity: u32 = lbl.result_arity;
         // D-093: block-with-params consumed `param_arity`
         // entry-time values; canonical post-block stack base
@@ -709,7 +738,12 @@ pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
         //       if-then inside loop inside block; loop's truncate
         //       emptied the stack at loop-end, leaving block-end
         //       with 0 entries but arity=1).
-        if (ctx.pushed_vregs.items.len < entry + arity) {
+        // A dead body reaches the `end` only through the `br`s, which left
+        // the value in the merge vregs.
+        if (arm_dead) {
+            if (ctx.pushed_vregs.items.len > entry) ctx.pushed_vregs.shrinkRetainingCapacity(entry);
+            try ctx.pushed_vregs.appendSlice(ctx.allocator, lbl.merge_top_vregs[0..arity]);
+        } else if (ctx.pushed_vregs.items.len < entry + arity) {
             if (ctx.pushed_vregs.items.len > entry) {
                 ctx.pushed_vregs.shrinkRetainingCapacity(entry);
             }
@@ -725,154 +759,76 @@ pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
                 try ctx.pushed_vregs.append(ctx.allocator, lbl.merge_top_vregs[i]);
             }
         } else {
-            const top_base = ctx.pushed_vregs.items.len - arity;
-            const dead_fallthrough = blk: {
-                var i: u32 = 0;
-                while (i < arity) : (i += 1) {
-                    if (ctx.pushed_vregs.items[top_base + i] != lbl.merge_top_vregs[i]) break :blk false;
-                }
-                break :blk true;
-            };
-            if (!dead_fallthrough) {
-                var i: u32 = 0;
-                while (i < arity) : (i += 1) {
-                    const src_vreg = ctx.pushed_vregs.items[top_base + i];
-                    const merge_vreg = lbl.merge_top_vregs[i];
-                    try merge_mov.emitMergeMov(ctx, src_vreg, merge_vreg, 1, 0);
-                }
-            }
-            // Overwrite top arity slots with merge_top_vregs so the
-            // downstream truncate (and consumers reading via
-            // pushed_vregs) see the canonical merge result.
-            var i: u32 = 0;
-            while (i < arity) : (i += 1) {
-                ctx.pushed_vregs.items[top_base + i] = lbl.merge_top_vregs[i];
-            }
+            // Shape (b) takes no move: each value already is its merge
+            // vreg. Then the top arity slots become merge_top_vregs so the
+            // downstream truncate (and consumers reading via pushed_vregs)
+            // see the canonical merge result.
+            const top = ctx.pushed_vregs.items[ctx.pushed_vregs.items.len - arity ..];
+            try merge_mov.emitMergeMoves(ctx, top, lbl.merge_top_vregs[0..arity], null);
+            @memcpy(top, lbl.merge_top_vregs[0..arity]);
         }
     }
 
+    // Wasm spec §3.4.4 (end) — an `if` with an else whose merge a live then
+    // arm or a `br` named. emitElse started the else arm at the frame's base,
+    // so a live else arm's results are the top `arity` values: move them into
+    // the merge vregs. A dead one (`arm_dead`) left no results; every edge
+    // that reaches the `end` already put the value in the merge vregs. Either
+    // way the merge vregs are the result. Without a merge (a dead then arm
+    // and no `br`), a live else arm's results stand as they are. Mirror of
+    // x86_64 and of liveness's if-merge `.end` arm.
     if (lbl.kind == .else_open and lbl.merge_captured) {
+        resolved = true;
         const arity: u32 = lbl.result_arity;
-        const dead_else = blk: {
-            if (ctx.pushed_vregs.items.len < arity) break :blk false;
-            const base = ctx.pushed_vregs.items.len - arity;
-            var i: u32 = 0;
-            while (i < arity) : (i += 1) {
-                if (ctx.pushed_vregs.items[base + i] != lbl.merge_top_vregs[i]) {
-                    break :blk false;
-                }
-            }
-            break :blk true;
-        };
-        if (dead_else) {
-            // Merge targets already on top of stack from the
-            // then arm. Skip MOVs; B fixups patched below.
-        } else if (lbl.param_arity > 0) {
-            // D-093 — `if (param T1..TK)` case: emitElse
-            // truncated the phantom V_then_result below the
-            // re-pushed params, so at .end the stack is just
-            // [..., V_else_result_0 .. V_else_result_{N-1}].
-            // MOV else-results into the captured merge slots
-            // (= V_then_result vregs); the truncate at line 730+
-            // collapses pushed_vregs to `entry_base + arity` and
-            // back-fills the canonical merge_top_vregs into the
-            // top slots. Mirrors the param=0 path's MOV+swap
-            // shape, just without the "verify merge_base" check
-            // (no phantom layer to verify against).
-            if (ctx.pushed_vregs.items.len < arity) {
-                dbg.print("codegen", "arm64/op_control: emitEndIntra (param else_open) needs >={d} pushed_vregs, got {d} (func_idx={d})\n", .{ arity, ctx.pushed_vregs.items.len, ctx.func.func_idx });
-                return Error.UnsupportedOp;
-            }
-            var i: u32 = arity;
-            while (i > 0) {
-                i -= 1;
-                const else_result = ctx.pushed_vregs.pop().?;
-                const merge_vreg = lbl.merge_top_vregs[i];
-                try merge_mov.emitMergeMov(ctx, else_result, merge_vreg, 1, 0);
-            }
-            // Push back canonical merge_top_vregs so the post-block
-            // consumer reads the merged result.
-            var j: u32 = 0;
-            while (j < arity) : (j += 1) {
-                try ctx.pushed_vregs.append(ctx.allocator, lbl.merge_top_vregs[j]);
-            }
-        } else if (ctx.pushed_vregs.items.len < 2 * arity) {
-            dbg.print("codegen", "arm64/op_control: emitEndIntra (else_open merge) needs >={d} pushed_vregs, got {d} (func_idx={d})\n", .{ 2 * arity, ctx.pushed_vregs.items.len, ctx.func.func_idx });
-            return Error.UnsupportedOp;
-        } else {
-            // Verify the slot below the else-results is the
-            // captured merge buffer. Mismatch surfaces as
-            // UnsupportedOp (matches single-result behaviour).
-            const merge_base = ctx.pushed_vregs.items.len - 2 * arity;
-            var v: u32 = 0;
-            while (v < arity) : (v += 1) {
-                if (ctx.pushed_vregs.items[merge_base + v] != lbl.merge_top_vregs[v]) {
-                    dbg.print("codegen", "arm64/op_control: emitEndIntra merge mismatch at slot {d} — top vreg={d}, merge={d} (func_idx={d})\n", .{ v, ctx.pushed_vregs.items[merge_base + v], lbl.merge_top_vregs[v], ctx.func.func_idx });
-                    return Error.UnsupportedOp;
-                }
-            }
-            // D-038 discharge: spill-aware merge MOV. Convention:
-            //   stage 0 = merge dest (def-then-store)
-            //   stage 1 = else-arm operand load
-            // For the unspilled common case both calls return home
-            // regs and the store helper is a no-op. Pop in reverse
-            // (top = else_{N-1}); MOVs are independent so order
-            // doesn't matter for correctness, but reverse-pop
-            // matches the natural top-of-stack consumption.
-            //
-            // Per-slot type dispatch — when the
-            // merge target is v128 (per `alloc.shapeTag`), use the
-            // q* helpers + `encMovV16B` so the full 128 bits move.
-            // Earlier behaviour was 32-bit ORR W which silently
-            // truncated v128 merges; surfaced via simd_const.386's
-            // `as-block-retval` / `as-if-then-retval` exports.
-            var i: u32 = arity;
-            while (i > 0) {
-                i -= 1;
-                const else_result = ctx.pushed_vregs.pop().?;
-                const merge_vreg = lbl.merge_top_vregs[i];
-                try merge_mov.emitMergeMov(ctx, else_result, merge_vreg, 1, 0);
-            }
+        const frame_base: usize = @as(usize, lbl.entry_stack_depth) -| @as(usize, lbl.param_arity);
+        if (!arm_dead) {
+            if (ctx.pushed_vregs.items.len < frame_base + arity) return Error.UnsupportedOp;
+            // emitMergeMov dispatches on the merge vreg's shape, so a v128
+            // result takes the vector path.
+            const top = ctx.pushed_vregs.items[ctx.pushed_vregs.items.len - arity ..];
+            try merge_mov.emitMergeMoves(ctx, top, lbl.merge_top_vregs[0..arity], null);
         }
+        if (ctx.pushed_vregs.items.len > frame_base) ctx.pushed_vregs.shrinkRetainingCapacity(frame_base);
+        try ctx.pushed_vregs.appendSlice(ctx.allocator, lbl.merge_top_vregs[0..arity]);
     }
-    // D-093 — implicit-else marshal. `(if (param T1..TK)
-    // (result T1..TK)) (then ...)` without an `.else` validates
-    // per Wasm spec §3.4.4 (params == results required). The
-    // cond=0 path takes an implicit identity else; the
-    // post-frame result is the original param. To honour this
-    // at runtime: MOV the then-body's top `result_arity` vregs
-    // into the captured `param_top_vregs` slots BEFORE the
-    // target_byte. cond=1 path falls through the MOVs (writing
-    // V_param.slot with the new value); cond=0 path's CBZ
-    // jumps to `target_byte` AFTER the MOVs (V_param.slot still
-    // has its def value).
-    if (lbl.kind == .if_then and lbl.param_arity > 0 and !lbl.merge_captured) {
+    // D-093 — implicit else. `(if (param T1..TK) (result T1..TK))` without
+    // an `.else` validates per Wasm spec §3.4.4 (params == results): the
+    // cond=0 path skips to `target_byte` with the params as the result, so
+    // the params' vregs are the merge (emitIf named them). A live then arm
+    // moves its results into them before `target_byte` (cond=0's CBZ jumps
+    // past the MOVs); a dead one (`arm_dead`) reaches the `end` only through a
+    // `br`, if at all (#739), and the `br` moved what it carried into them.
+    if (lbl.kind == .if_then and lbl.param_arity > 0) {
+        resolved = true;
         if (lbl.param_arity != lbl.result_arity) return Error.UnsupportedOp;
         const arity: u32 = lbl.result_arity;
-        if (ctx.pushed_vregs.items.len < arity) return Error.UnsupportedOp;
-        const top_base = ctx.pushed_vregs.items.len - arity;
-        var i: u32 = 0;
-        while (i < arity) : (i += 1) {
-            const src_vreg = ctx.pushed_vregs.items[top_base + i];
-            const dst_vreg = lbl.param_top_vregs[i];
-            try merge_mov.emitMergeMov(ctx, src_vreg, dst_vreg, 1, 0);
+        if (lbl.merge_captured and !std.mem.eql(u32, lbl.merge_top_vregs[0..arity], lbl.param_top_vregs[0..arity])) return Error.UnsupportedOp;
+        const frame_base: usize = @as(usize, lbl.entry_stack_depth) -| @as(usize, lbl.param_arity);
+        if (ctx.pushed_vregs.items.len < frame_base) return Error.UnsupportedOp;
+        if (arm_dead) {
+            ctx.pushed_vregs.shrinkRetainingCapacity(frame_base);
+            try ctx.pushed_vregs.appendSlice(ctx.allocator, lbl.param_top_vregs[0..arity]);
+        } else {
+            if (ctx.pushed_vregs.items.len < frame_base + arity) return Error.UnsupportedOp;
+            // Then the top arity vregs become param_top_vregs so post-if
+            // consumers read the canonical merged slot.
+            const top = ctx.pushed_vregs.items[ctx.pushed_vregs.items.len - arity ..];
+            try merge_mov.emitMergeMoves(ctx, top, lbl.param_top_vregs[0..arity], null);
+            @memcpy(top, lbl.param_top_vregs[0..arity]);
         }
-        // Replace top arity vregs with param_top_vregs so post-if
-        // consumers read the canonical merged slot.
-        var j: u32 = 0;
-        while (j < arity) : (j += 1) {
-            ctx.pushed_vregs.items[top_base + j] = lbl.param_top_vregs[j];
-        }
+    } else if (lbl.kind == .if_then and lbl.merge_captured) {
+        // An `if` without params or an else returns nothing, so no `br`
+        // carries it a value; a captured merge here is not a shape this
+        // knows how to place.
+        return Error.UnsupportedOp;
     }
     const target_byte: u32 = @intCast(ctx.buf.items.len);
     // Patch the if-then's skip-CBZ if it's still pending (no
     // `else` was encountered).
     if (lbl.if_skip_byte) |skip_byte| {
-        const disp: i32 = @as(i32, @intCast(target_byte)) -
-            @as(i32, @intCast(skip_byte));
         const orig = std.mem.readInt(u32, ctx.buf.items[skip_byte..][0..4], .little);
         const rt: inst.Xn = @intCast(orig & 0x1F);
-        const new_cbz = inst.encCbzW(rt, @divExact(disp, 4));
+        const new_cbz = inst.encCbzW(rt, try gpr.rel(i19, skip_byte, target_byte));
         std.mem.writeInt(u32, ctx.buf.items[skip_byte..][0..4], new_cbz, .little);
     }
     // Patch all forward br fixups that targeted this label
@@ -880,14 +836,12 @@ pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
     // else-end B). Loop labels have no pending fixups.
     if (lbl.kind == .block or lbl.kind == .if_then or lbl.kind == .else_open) {
         for (lbl.pending.items) |fx| {
-            const disp_words: i32 = @as(i32, @intCast(target_byte)) -
-                @as(i32, @intCast(fx.byte_offset));
             const new_word: u32 = switch (fx.kind) {
-                .b_uncond => inst.encB(@divExact(disp_words, 4)),
+                .b_uncond => inst.encB(try gpr.rel(i26, fx.byte_offset, target_byte)),
                 .cbnz_w => blk: {
                     const orig = std.mem.readInt(u32, ctx.buf.items[fx.byte_offset..][0..4], .little);
                     const rt: inst.Xn = @intCast(orig & 0x1F);
-                    break :blk inst.encCbnzW(rt, @divExact(disp_words, 4));
+                    break :blk inst.encCbnzW(rt, try gpr.rel(i19, fx.byte_offset, target_byte));
                 },
             };
             std.mem.writeInt(u32, ctx.buf.items[fx.byte_offset..][0..4], new_word, .little);
@@ -917,6 +871,13 @@ pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
     // when the block had params (block:param tests).
     const entry_base: usize = @as(usize, lbl.entry_stack_depth) -| @as(usize, lbl.param_arity);
     const new_len: usize = entry_base + @as(usize, lbl.result_arity);
+    // A dead arm no merge or param resolved: what it left before its
+    // terminator is not the frame's results (Wasm spec §3.3.8: the terminator
+    // returns the stack to the frame's height), and need not have their types.
+    // Drop it; the mint below fills every result.
+    if (arm_dead and !resolved and ctx.pushed_vregs.items.len > entry_base) {
+        ctx.pushed_vregs.shrinkRetainingCapacity(entry_base);
+    }
     if (ctx.pushed_vregs.items.len > new_len and lbl.result_arity > 0) {
         const top_start = ctx.pushed_vregs.items.len - lbl.result_arity;
         var i: usize = 0;
@@ -927,18 +888,35 @@ pub fn emitEndIntra(ctx: *EmitCtx, _: *const ZirInstr) Error!void {
     if (ctx.pushed_vregs.items.len > new_len) {
         ctx.pushed_vregs.shrinkRetainingCapacity(new_len);
     }
-    // D-093: `.loop` fall-through dead — pad with
-    // placeholder vreg 0 so the downstream post-loop pop
-    // doesn't underflow. Extended (D-130) to all
-    // block kinds: a block can become dead via `unreachable`
-    // / `br_table` inside its body without any `br` having
-    // captured a merge target (e.g. `unreached-valid.wast`
-    // `meet-bottom`: br_table-in-dead-code emits nothing, the
-    // merge-MOV mechanism never fires, and the block's `.end`
-    // sees pushed_vregs.len < entry + result_arity). Pad with
-    // vreg 0 (recognised as the dead-fall-through
-    // placeholder by marshalFunctionReturn / `.drop` etc.).
-    while (ctx.pushed_vregs.items.len < new_len) {
-        try ctx.pushed_vregs.append(ctx.allocator, 0);
+    // D-093 / D-130: a frame whose last arm is dead and that nothing else
+    // resolved closes with no results (any block kind; e.g.
+    // `unreached-valid.wast` `meet-bottom`). Mint a fresh vreg for each, of
+    // its result type. A fall-through never reaches this `.end`; a catch
+    // clause that targets an `if` can, and its landing pad writes the payload
+    // into these vregs. Liveness mints the same ids at this pc (#399).
+    if (ctx.pushed_vregs.items.len < new_len) {
+        if (ctx.pushed_vregs.items.len < entry_base) return Error.UnsupportedOp;
+        const k = ctx.pushed_vregs.items.len - entry_base;
+        const m = new_len - ctx.pushed_vregs.items.len;
+        try ctx.pushed_vregs.resize(ctx.allocator, new_len);
+        std.mem.copyBackwards(u32, ctx.pushed_vregs.items[entry_base + m .. new_len], ctx.pushed_vregs.items[entry_base .. entry_base + k]);
+        for (ctx.pushed_vregs.items[entry_base .. entry_base + m]) |*slot| {
+            const v = ctx.next_vreg.*;
+            ctx.next_vreg.* += 1;
+            if (v >= ctx.alloc.slots.len) return Error.SlotOverflow;
+            slot.* = v;
+        }
     }
+}
+
+// ============================================================
+// Tests
+// ============================================================
+
+const testing = std.testing;
+
+test "pollWrites: the back-edge poll's two scratch registers, and no other" {
+    try testing.expect(pollWrites(16));
+    try testing.expect(pollWrites(17));
+    for ([_]inst.Xn{ 0, 14, 15 } ++ abi.allocatable_gprs) |r| try testing.expect(!pollWrites(r));
 }

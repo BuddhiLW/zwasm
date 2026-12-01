@@ -24,6 +24,7 @@
 //! zones (`interp/`, `wasi/`, `frontend/`, `ir/`, `util/`) freely.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const runtime = @import("../runtime/runtime.zig");
 const runtime_instance = @import("../runtime/instance/instance.zig");
@@ -37,6 +38,7 @@ const hooks = @import("../runtime/hooks.zig");
 const vec = @import("vec.zig");
 const trap_trace = @import("../interp/trap_trace.zig");
 const interp_mvp = @import("../interp/mvp.zig");
+const interp_dispatch = @import("../interp/dispatch.zig");
 const runner = @import("../engine/runner.zig"); // ADR-0200 JIT engine (Zone 2)
 const build_options = @import("build_options");
 const wasm_2_0_enabled = @backingInt(build_options.wasm_level) >= @backingInt(@as(@TypeOf(build_options.wasm_level), .v2_0));
@@ -2004,6 +2006,29 @@ test "g_dispatch_table_storage stays page-aligned (#541)" {
     try testing.expectEqual(@as(?usize, 4096), @typeInfo(@TypeOf(&g_dispatch_table_storage)).pointer.attrs.@"align");
 }
 
+// Every format gets the same `linksection` from the same source, so the
+// ELF legs catch a handler that lacks it for all of them.
+test "runFrame and every interp handler sit in one section (#548)" {
+    if (comptime builtin.object_format != .elf) return;
+    const bounds = struct {
+        extern const __start_zwasm_interp: u8;
+        extern const __stop_zwasm_interp: u8;
+    };
+    const lo = @intFromPtr(&bounds.__start_zwasm_interp);
+    const hi = @intFromPtr(&bounds.__stop_zwasm_interp);
+    const run_frame = interp_dispatch.runFrameAddress();
+    try testing.expect(run_frame >= lo and run_frame < hi);
+    var outside: usize = 0;
+    for (dispatchTable().interp, 0..) |slot, i| {
+        const h = @intFromPtr(slot orelse continue);
+        if (h < lo or h >= hi) {
+            std.debug.print("handler for {t} lies outside the section\n", .{@as(zir.ZirOp, @fromBackingInt(@intCast(i)))});
+            outside += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), outside);
+}
+
 /// `zwasm_instance_get_func` — project-extension helper that
 /// resolves an Instance + function index into a fresh `Func`
 /// handle. The C host owns the returned pointer and must call
@@ -2062,11 +2087,11 @@ pub const RefMarshalCtx = struct {
 /// we only read it — no free here.)
 pub fn marshalValIn(v: Val) runtime.Value {
     return switch (v.kind) {
-        .i32 => .{ .i32 = v.of.i32 },
-        .i64 => .{ .i64 = v.of.i64 },
-        .f32 => .{ .bits64 = @as(u64, @as(u32, @bitCast(v.of.f32))) },
-        .f64 => .{ .bits64 = @bitCast(v.of.f64) },
-        .anyref, .funcref => .{ .ref = if (v.of.ref) |rp| refPayload(rp) else runtime.Value.null_ref },
+        .i32 => runtime.Value.fromI32(v.of.i32),
+        .i64 => runtime.Value.fromI64(v.of.i64),
+        .f32 => runtime.Value.fromF32Bits(@bitCast(v.of.f32)),
+        .f64 => runtime.Value.fromF64Bits(@bitCast(v.of.f64)),
+        .anyref, .funcref => runtime.Value.fromRef(if (v.of.ref) |rp| refPayload(rp) else runtime.Value.null_ref),
     };
 }
 
@@ -2619,7 +2644,7 @@ pub export fn wasm_table_set(t: ?*Table, idx: u32, ref: ?*Ref) callconv(.c) bool
         break :blk rt.tables[handle.table_idx];
     } else (handle.tinst orelse return false).*; // refs slice aliased — write hits the backing
     if (idx >= tab.refs.len) return false;
-    tab.refs[idx] = .{ .ref = payload };
+    tab.refs[idx] = runtime.Value.fromRef(payload);
     return true;
 }
 
@@ -2662,7 +2687,7 @@ pub export fn wasm_table_grow(t: ?*Table, delta: u32, init: ?*Ref) callconv(.c) 
     }
     const grown = alloc.realloc(tab_ptr.refs, new_len) catch return false;
     const payload: u64 = if (init) |r| r.ref else runtime.Value.null_ref;
-    for (grown[old_len..new_len]) |*slot| slot.* = .{ .ref = payload };
+    for (grown[old_len..new_len]) |*slot| slot.* = runtime.Value.fromRef(payload);
     tab_ptr.refs = grown;
     return true;
 }

@@ -10,6 +10,274 @@ SemVer compatibility guarantees start at the first stable `v2.0.0` tag.
 
 ## [Unreleased]
 
+## [2.12.1] - 2026-11-20
+
+### Added
+
+- **Each release archive carries SLSA build provenance.** `gh attestation
+  verify <archive> --repo zwasm/zwasm` confirms the archive was built by the
+  release workflow from the tagged commit; `SHA256SUMS` alone could not tell a
+  replaced archive from the original.
+
+### Fixed
+
+- **On the arm64 JIT, `br_on_null` to a loop branches exactly when its
+  operand is null.** On the back edge of a loop with no params the branch
+  was never taken without a fuel budget, and always taken with one (the call
+  then ended in `out_of_fuel`): it tested a register the back-edge poll had
+  just written. It now reads its condition first.
+
+- **On the JIT, an `if` with no else whose then arm branches to the `if`'s
+  own label gives its params when the condition is zero.** An `if` with no
+  else behaves as one whose else arm is empty, so its params are its results,
+  and a branch to its label carries the results. The JIT compiles the shape
+  to that rule and gives what the interpreter gives.
+
+### Security
+
+- **On the JIT, a GC allocation that fails now traps `out_of_memory`** (#364).
+  `array.new`, `array.new_default`, `array.new_fixed`, `struct.new` and
+  `struct.new_default` checked the result on the interpreter but not the JIT,
+  where a failed allocation (the GC heap's 4 GiB cap) returned a null reference.
+  The JIT now traps there, and declines a v128-element `array.new`.
+  [GHSA-pjxf-4q9v-jpwq](https://github.com/zwasm/zwasm/security/advisories/GHSA-pjxf-4q9v-jpwq).
+
+- **On the arm64 JIT, a call's stack arguments, the frame reserved for them and
+  the return buffer of a callee with three or more results follow one rule**
+  (#425). On Apple targets the buffer was placed by an eight-bytes-per-scalar
+  count while the frame reserved the four-byte-packed size; it now starts where
+  the reserved argument region ends, on every arm64 target.
+  [GHSA-493c-fvh2-2pv7](https://github.com/zwasm/zwasm/security/advisories/GHSA-493c-fvh2-2pv7).
+
+- **`throw_ref` of a null `exnref` traps `null_reference` on the JIT, as on the
+  interpreter** (#745). It raised an exception instead, which a `try_table`
+  clause could catch and the run went on.
+  [GHSA-wwr2-84fx-2j37](https://github.com/zwasm/zwasm/security/advisories/GHSA-wwr2-84fx-2j37).
+
+- **On arm64, the JIT declines a function when a branch or a literal load in
+  it cannot reach its target, and the interpreter runs the module.** Both
+  reach 1 MiB, so this is a function with more than about 1 MiB of machine
+  code; `--engine jit` reports the distance and the reach. A module is also
+  declined when an entry wrapper is more than a call's 128 MiB from its
+  function (`DisplacementOverflow`).
+  [GHSA-9v38-4fvh-wjp6](https://github.com/zwasm/zwasm/security/advisories/GHSA-9v38-4fvh-wjp6).
+
+- **A `try_table` catch clause whose label is the function's own label returns
+  the delivered values — the tag's payload, and the exnref for a `_ref` clause —
+  as the function's results, on the interpreter and on both JIT architectures.**
+  Earlier neither engine reached the function's return path for it.
+
+- **On the JIT, every path that reaches the end of an `if` delivers its own
+  values to it**, when an arm ends in a terminator, when a `br_if` targets the
+  `if`, and when the `if` has no else (#739). Before, a then-arm short of its
+  results took its value from below the `if`, with no trap.
+  [GHSA-grpg-98rp-93g7](https://github.com/zwasm/zwasm/security/advisories/GHSA-grpg-98rp-93g7).
+
+- **On the JIT, the values an edge delivers to a merge are moved as one
+  parallel assignment**, on x86_64 and arm64: at the end of a block or of an
+  `if` arm, and on a branch to a block, an `if` or a loop. Each edge delivers
+  its own values when they sit where another edge's values go.
+  [GHSA-4wxj-2fwr-xxwq](https://github.com/zwasm/zwasm/security/advisories/GHSA-4wxj-2fwr-xxwq).
+
+- **On the JIT, a block whose body ends in `unreachable` before producing its
+  result traps as the interpreter does** (#399). Before, in a function that
+  computed nothing else, reading that result indexed an empty table and the
+  process aborted, on `--engine jit` and on the default engine.
+  [GHSA-pxpg-mx84-x9c9](https://github.com/zwasm/zwasm/security/advisories/GHSA-pxpg-mx84-x9c9).
+
+### Documentation
+
+- **`SECURITY.md` states what a small group of maintainers can keep doing**
+  (ADR-0237). A sandbox, isolation or grant breach is released within 30 days
+  of its fix being ready (14 if it was reported from outside), at most one
+  security release every two weeks. An advisory is published for those and
+  for any report from outside; other security fixes are listed under
+  Security here.
+
+### Known limitations
+
+- **The `wasi:http` host holds every request and response body whole in host
+  memory** (#761). `--max-memory` and the memory-pages limit cap a guest's
+  linear memory, not this: a guest that makes or serves an HTTP exchange, or
+  the peer of its request, chooses the size of a host allocation. Bound the
+  process's memory from outside when such a guest is not trusted.
+
+## [2.12.0] - 2026-11-15
+
+### Changed
+
+- **zwasm is built and tested with Zig 0.17.1** (#727). Zig 0.17.0 still
+  builds the package and does not refuse its `minimum_zig_version` of 0.17.1,
+  but CI no longer runs it.
+
+### Fixed
+
+- **A `wasi:http` request goes out with only the guest's headers, `host` and
+  its framing** (#711). The host added `user-agent`, `accept-encoding` and
+  `connection: keep-alive` the guest did not set, and a guest that set
+  `user-agent` or `accept-encoding` itself sent that header twice.
+
+- **A `wasi:http` 0.3 handler that awaits the future `response.new` returns
+  completes** (#734). Nothing resolved it, so the handler failed with
+  `AsyncDeadlock` and `zwasm serve` answered 500. It now resolves `ok` once the
+  host has the whole response or the response is dropped, and with what the
+  guest writes to `res` when the guest passes its own response to `consume-body`.
+
+- **A `wasi:http` response with a `content-encoding` std's HTTP client does not
+  decode no longer stops the call** (#738). A zstd or compress response failed
+  only after the peer closed the connection; it now reaches the guest undecoded.
+  A br response fails at once with `HTTP-response-content-coding`, and any head
+  the client cannot parse closes the connection rather than waiting on it.
+
+### Security
+
+- **On the JIT, a catch clause whose label is a `loop` branches to the loop's
+  header, as `br` to that label does** (#369).
+  [GHSA-3983-xv7h-r8vx](https://github.com/zwasm/zwasm/security/advisories/GHSA-3983-xv7h-r8vx).
+
+- **The validator types each operand of a GC constructor in a constant
+  expression, and each element segment item, against the type its position
+  requires** (#430, #285). A module whose operand or item does not fit, as
+  the spec's constant-expression typing and `check_elem` require, is rejected.
+  [GHSA-rg2g-8x8j-3pm9](https://github.com/zwasm/zwasm/security/advisories/GHSA-rg2g-8x8j-3pm9).
+
+- **A constant expression's value has all 16 bytes defined, so `zwasm compile`
+  gives the same `.cwasm` bytes for the same module.** Above the value's own
+  bytes the slot is zero, for globals, tables and element items on both engines.
+  [GHSA-gj6g-62gx-5cwf](https://github.com/zwasm/zwasm/security/advisories/GHSA-gj6g-62gx-5cwf).
+
+- **The validator checks the reference operand of `throw_ref`, `ref.test`,
+  `ref.cast`, `array.len`, `br_on_cast` and `i31.get` against its spec type**
+  (#322): `exnref`, the cast target's hierarchy, `arrayref`, `rt1` and
+  `i31ref`. A module whose operand is outside it is rejected.
+  [GHSA-fv27-pjx7-p4m3](https://github.com/zwasm/zwasm/security/advisories/GHSA-fv27-pjx7-p4m3).
+
+- **A WASI path is resolved one component at a time and stays beneath its
+  preopen.** A path that leaves it, as text or through a symlink, is refused
+  (`notcapable` on 0.1, `not-permitted` on 0.2 and 0.3), and a new symlink's
+  target is checked from the directory the link lands in.
+  [GHSA-vh35-jrc2-qj4q](https://github.com/zwasm/zwasm/security/advisories/GHSA-vh35-jrc2-qj4q).
+
+### Documentation
+
+- **`SECURITY.md` says when a security fix is released.** A sandbox,
+  isolation or grant breach, or memory unsafety in the host, gets a release
+  of its own. A host process that stops cleanly, or a limit that does not
+  hold, rides the next release, at most 30 days after the fix reaches `main`.
+
+### Known limitations
+
+- **`--timeout` and `Instance.interrupt` do not stop a guest inside a host call
+  that blocks** (#732). A preview1 `fd_read` of a silent stdin outlasts them; a
+  preview1 `poll_oneoff` clock wait is interrupted. A WASI 0.2 / 0.3 clock wait
+  and a 0.2 socket read outlast them too (#730).
+
+## [2.11.1] - 2026-11-12
+
+### Fixed
+
+- **`zig build` configures on a tree without `test/`, so zwasm builds as a
+  package again** (#724). 2.11.0's `build.zig` walked a test corpus on every
+  build and panicked when it was missing, which is the tree a Zig dependency
+  or a vendored copy holds. 2.10.0 was not affected.
+
+## [2.11.0] - 2026-11-11
+
+### Added
+
+- **`zwasm serve` runs a WASI 0.3 `wasi:http/service` component as an
+  HTTP/1.1 server** (#688). One instance, one request at a time; `--addr`
+  (default `127.0.0.1:8080`, port 0 picks a free one); prints
+  `Serving HTTP on http://…` to stderr. The 0.2 `incoming-handler` half is
+  still not served.
+
+### Fixed
+
+- **A WASI 0.1 `poll_oneoff` clock subscription with an unknown `clock_id`
+  fails with `inval` on the relative path too** (#311). Before, an id that is
+  none of the four `clockid` values was checked only when `ABSTIME` was set,
+  and a relative subscription with it became a plain timer.
+
+- **A WASI 0.2 guest's filesystem error for a path outside the preopen is
+  `not-permitted`, as the spec and wasmtime give it** (#462). That and seven
+  other conditions (`deadlock`, `quota`, `no-lock`, `not-recoverable`,
+  `no-tty`, `no-such-device`, `text-file-busy`) read as `io` before.
+
+- **The interpreter's speed no longer moves with code laid out around it**
+  (#548). The dispatch loop and every handler sit in one link section; a
+  change elsewhere in the binary used to shift them by up to 12%.
+
+- **A trap the guest's `cabi_realloc` or a resource destructor raises reaches
+  the embedder as that trap** (#550). Before, both reported `HostTrap`, the
+  name for a host-side failure.
+
+- **`wasi:http` fields refuse the forbidden field names** (#698). `set`,
+  `append`, `from-list`, `delete` and `get-and-delete` answer `forbidden` for
+  `connection`, `host`, `transfer-encoding` and the six others wasmtime
+  refuses, in any casing; before, any syntactically valid name went through.
+
+- **`wasi:http` `set-path-with-query` refuses a path that is not
+  origin-form** (#699). A value must be empty or start with `/` or `?`;
+  before, `a/b/c` or `http://other.example/x` was accepted and then spliced
+  onto the request's authority.
+
+- **A WASI 0.3 request's `sent` future resolves, so a guest that awaits it
+  no longer deadlocks** (#703). The host minted it and never wrote it; now
+  it resolves with the send's outcome (`ok`, or the `error-code`
+  `client.send` returned), and `ok` when the request is dropped unsent, as
+  wasmtime does.
+
+- **A WASI 0.3 response's trailer section reaches the guest** (#704). The
+  trailers future `consume-body` hands out always resolved `ok(none)`; it
+  now resolves `ok(some(fields))` with the trailers a chunked response
+  carried.
+
+- **A WASI 0.3 request sends the trailers its future resolves to** (#705).
+  The host dropped the request's trailers future at `client.send`, so the
+  guest's write never completed and the instance deadlocked. Now
+  `ok(some)` sends the body chunked with that trailer section, and `err`
+  aborts the request: `client.send` returns the guest's error.
+
+- **An interpreter call chain deeper than 256 no longer traps
+  `CallStackExhausted` while the host stack has room** (#638). Frames past
+  256 go into heap chunks; the cap is `Runtime.max_frame_depth` (16384),
+  and the native-stack check still traps runaway recursion first.
+
+- **A component built with the preview1 adapter (Go, TinyGo, C) links and
+  runs** (#634). It failed with `UnknownImport`: the adapter's `env::memory`
+  and three WASI 0.2 rows it imports (`filesystem-error-code`, the 0.2 clock
+  `resolution`s) were not served.
+
+### Security
+
+- **On the JIT, a value a block carries out through `br_on_null`,
+  `br_on_non_null`, `br_on_cast` or `br_on_cast_fail` keeps its register
+  until it is used** (#400). Before, a call in between could take the
+  register, and a module could make the JIT read or write outside the GC
+  heap through a reference of its choosing. The interpreter was not affected.
+  [GHSA-4p74-j99r-p339](https://github.com/zwasm/zwasm/security/advisories/GHSA-4p74-j99r-p339).
+
+- **A `wasi:http` request answered with a 3xx returns that response to the
+  guest** (#711). Before, the host followed up to three redirects itself, and
+  a redirect to an `https://` URL stopped the host process. Now the guest
+  receives the 3xx with its `location` header and body, and the host sends no
+  further request, as wasmtime does. Both 0.2 and 0.3.
+  [GHSA-hqq2-pc6j-fjq9](https://github.com/zwasm/zwasm/security/advisories/GHSA-hqq2-pc6j-fjq9).
+
+- **A `wasi:http` client request is sent only when its scheme is `http`.**
+  Before, the 0.3 client sent a request whose scheme was `https`, another
+  scheme or unset as plain `http://`, and the 0.2 client did so for an unset
+  scheme. Now 0.3 fails with `HTTP-protocol-error` and 0.2's `handle` refuses
+  with `HTTP-request-URI-invalid`. The client does not speak `https` yet.
+  [GHSA-7h6h-97q3-p224](https://github.com/zwasm/zwasm/security/advisories/GHSA-7h6h-97q3-p224).
+
+### Documentation
+
+- **The threat model covers `zwasm serve`.** A peer that connects to its
+  listener is untrusted, and a host crash it causes is a breach of goal 2;
+  the listener has no TLS or authentication, and its availability is not a
+  security goal.
+
 ## [2.10.0] - 2026-11-08
 
 ### Added

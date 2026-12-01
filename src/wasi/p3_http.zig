@@ -4,7 +4,7 @@
 //! The OS-agnostic data model half: the `fields` resource (RFC 9110
 //! field-name/field-value validation + ordered storage) and the
 //! request/request-options/response models. The component trampolines
-//! (`component_wasi_p3_host.zig`, `component_wasi_p2_http.zig`) lower WIT
+//! (`component_wasi_p3_http.zig`, `component_wasi_p2_http.zig`) lower WIT
 //! records onto this surface; nothing here touches guest memory.
 //!
 //! DIVERGENCE note (pinned by the official http-fields test): field NAMES
@@ -45,6 +45,20 @@ pub fn validFieldName(name: []const u8) bool {
     return true;
 }
 
+/// Wasmtime's `DEFAULT_FORBIDDEN_HEADERS`, which the official http-fields
+/// test asserts; the spec has no list yet (WebAssembly/WASI#940).
+const forbidden_field_names = [_][]const u8{
+    "connection",        "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+    "transfer-encoding", "upgrade",    "host",               "http2-settings",
+};
+
+pub fn isForbiddenFieldName(name: []const u8) bool {
+    for (forbidden_field_names) |f| {
+        if (std.ascii.eqlIgnoreCase(f, name)) return true;
+    }
+    return false;
+}
+
 /// RFC 9110 §5.6.2 `field-value`: SP / HTAB / VCHAR (0x21-0x7E) /
 /// obs-text (0x80-0xFF). (The full ABNF also forbids leading/trailing
 /// SP/HTAB; the official corpus treats them as valid — e.g. `" \t \t "` —
@@ -83,7 +97,10 @@ pub const HttpFields = struct {
         self.* = .{};
     }
 
-    fn appendPair(self: *HttpFields, alloc: std.mem.Allocator, name: []const u8, value: []const u8) !void {
+    /// No syntax or forbidden-name check: also the seed of a host-minted
+    /// incoming request's headers, which wasmtime passes to the guest as
+    /// received (`FieldMap::new_immutable`).
+    pub fn appendPair(self: *HttpFields, alloc: std.mem.Allocator, name: []const u8, value: []const u8) !void {
         const n = try alloc.alloc(u8, name.len);
         errdefer alloc.free(n);
         for (name, 0..) |c, i| n[i] = std.ascii.toLower(c);
@@ -122,6 +139,7 @@ pub const HttpFields = struct {
         if (self.immutable) return error.Immutable;
         if (!validFieldName(name)) return error.InvalidSyntax;
         for (values) |v| if (!validFieldValue(v)) return error.InvalidSyntax;
+        if (isForbiddenFieldName(name)) return error.Forbidden;
         self.removeAll(alloc, name);
         for (values) |v| self.appendPair(alloc, name, v) catch return error.Other;
     }
@@ -130,6 +148,7 @@ pub const HttpFields = struct {
     pub fn delete(self: *HttpFields, alloc: std.mem.Allocator, name: []const u8) FieldsError!void {
         if (self.immutable) return error.Immutable;
         if (!validFieldName(name)) return error.InvalidSyntax;
+        if (isForbiddenFieldName(name)) return error.Forbidden;
         self.removeAll(alloc, name);
     }
 
@@ -138,6 +157,7 @@ pub const HttpFields = struct {
     pub fn getAndDelete(self: *HttpFields, out: *std.ArrayList([]u8), alloc: std.mem.Allocator, name: []const u8) FieldsError!void {
         if (self.immutable) return error.Immutable;
         if (!validFieldName(name)) return error.InvalidSyntax;
+        if (isForbiddenFieldName(name)) return error.Forbidden;
         var i: usize = 0;
         while (i < self.entries.items.len) {
             const p = self.entries.items[i];
@@ -154,6 +174,7 @@ pub const HttpFields = struct {
         if (self.immutable) return error.Immutable;
         if (!validFieldName(name)) return error.InvalidSyntax;
         if (!validFieldValue(value)) return error.InvalidSyntax;
+        if (isForbiddenFieldName(name)) return error.Forbidden;
         self.appendPair(alloc, name, value) catch return error.Other;
     }
 
@@ -161,6 +182,7 @@ pub const HttpFields = struct {
     pub fn appendChecked(self: *HttpFields, alloc: std.mem.Allocator, name: []const u8, value: []const u8) FieldsError!void {
         if (!validFieldName(name)) return error.InvalidSyntax;
         if (!validFieldValue(value)) return error.InvalidSyntax;
+        if (isForbiddenFieldName(name)) return error.Forbidden;
         self.appendPair(alloc, name, value) catch return error.Other;
     }
 
@@ -244,9 +266,14 @@ pub fn validScheme(s: []const u8) bool {
     return true;
 }
 
-/// RFC 3986 path+query alphabet (pchar + "/" + "?"; raw UTF-8 ≥ 0x80
-/// accepted per the official corpus). DEL (0x7F) rejected.
+/// Shape: origin-form (leading "/"), query-only (leading "?") or empty;
+/// absolute-form and relative paths are rejected, as wasmtime's
+/// `parse_path_with_query` does — the request URL is built as
+/// authority ++ path. Then the RFC 3986 path+query alphabet (pchar +
+/// "/" + "?"; raw UTF-8 ≥ 0x80 accepted per the official corpus). DEL
+/// (0x7F) rejected.
 pub fn validPathWithQuery(s: []const u8) bool {
+    if (s.len != 0 and s[0] != '/' and s[0] != '?') return false;
     for (s) |c| {
         const ok = std.ascii.isAlphanumeric(c) or c >= 0x80 or switch (c) {
             '-', '.', '_', '~', '%', '!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '@', '/', '?' => true,
@@ -307,6 +334,10 @@ pub const HttpRequest = struct {
     options_rep: ?u32 = null,
     contents_stream: ?u32 = null,
     trailers_future: u32 = 0,
+    /// The `sent` future `request.new` returned: the guest's readable, and
+    /// the writable the host holds until it resolves it (0 = none or done).
+    sent_readable: u32 = 0,
+    sent_writable: u32 = 0,
 
     pub fn deinit(self: *HttpRequest, alloc: std.mem.Allocator) void {
         self.method.deinit(alloc);
@@ -325,6 +356,13 @@ pub const HttpResponse = struct {
     headers_rep: u32,
     contents_stream: ?u32 = null,
     trailers_future: u32 = 0,
+    /// The trailer section a host-sent request's response carried (a fields
+    /// rep), handed out by `consume-body`'s host-resolved trailers future.
+    trailers_rep: ?u32 = null,
+    /// The future `response.new` returned, as `HttpRequest`'s `sent`; a
+    /// host-built response has none.
+    sent_readable: u32 = 0,
+    sent_writable: u32 = 0,
 };
 
 // ============================================================
@@ -393,6 +431,43 @@ test "fields: ordered storage, case-insensitive access, lowercased copy-all" {
     f.immutable = false;
 }
 
+test "fields: every mutator refuses a forbidden name in any casing" {
+    const alloc = testing.allocator;
+    var f: HttpFields = .{};
+    defer f.deinit(alloc);
+
+    var out: std.ArrayList([]u8) = .empty;
+    defer out.deinit(alloc);
+    for ([_][]const u8{ "Connection", "HOST", "transfer-encoding" }) |name| {
+        try testing.expectError(error.Forbidden, f.set(alloc, name, &.{"v"}));
+        try testing.expectError(error.Forbidden, f.append(alloc, name, "v"));
+        try testing.expectError(error.Forbidden, f.appendChecked(alloc, name, "v"));
+        try testing.expectError(error.Forbidden, f.delete(alloc, name));
+        try testing.expectError(error.Forbidden, f.getAndDelete(&out, alloc, name));
+    }
+    try testing.expectEqual(@as(usize, 0), f.entries.items.len);
+
+    // Spelled out, not read from `forbidden_field_names`, so dropping an
+    // entry there fails here.
+    for ([_][]const u8{
+        "connection",        "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+        "transfer-encoding", "upgrade",    "host",               "http2-settings",
+    }) |name| try testing.expect(isForbiddenFieldName(name));
+
+    // Only the exact names: a longer name that contains one is ordinary.
+    try f.append(alloc, "ConnectionLevel142", "v");
+    try f.append(alloc, "x-connection", "v");
+    try testing.expectEqual(@as(usize, 2), f.entries.items.len);
+
+    // Immutability is reported before the name is looked at.
+    f.immutable = true;
+    try testing.expectError(error.Immutable, f.set(alloc, "host", &.{"v"}));
+    try testing.expectError(error.Immutable, f.append(alloc, "host", "v"));
+    try testing.expectError(error.Immutable, f.delete(alloc, "host"));
+    try testing.expectError(error.Immutable, f.getAndDelete(&out, alloc, "host"));
+    f.immutable = false;
+}
+
 test "request validators pin the official corpus alphabets" {
     // method = token; empty rejected.
     try testing.expect(validMethod("coucou"));
@@ -407,8 +482,14 @@ test "request validators pin the official corpus alphabets" {
     try testing.expect(!validScheme("ht tp"));
     // path-with-query: pchar + / + ? + raw UTF-8; DEL and space rejected.
     try testing.expect(validPathWithQuery("/a/../../bar"));
+    try testing.expect(validPathWithQuery("//hi"));
     try testing.expect(validPathWithQuery("?foo"));
     try testing.expect(validPathWithQuery(""));
+    // Shape: a relative or absolute-form path is rejected (#699).
+    try testing.expect(!validPathWithQuery("a/b/c"));
+    try testing.expect(!validPathWithQuery("../.."));
+    try testing.expect(!validPathWithQuery("http://example.com"));
+    try testing.expect(!validPathWithQuery(".attacker.net/x"));
     try testing.expect(validPathWithQuery("/caf\xc3\xa9"));
     try testing.expect(!validPathWithQuery("/a b"));
     try testing.expect(!validPathWithQuery("/\x7f"));

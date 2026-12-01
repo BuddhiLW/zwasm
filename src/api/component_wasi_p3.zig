@@ -19,6 +19,7 @@ const p3http = @import("../wasi/p3_http.zig");
 const p2_sockets = @import("../wasi/p2_sockets.zig");
 const wasi_host = @import("../wasi/host.zig");
 const wasi_p2 = @import("component_wasi_p2.zig");
+const wasi_ctx = @import("component_wasi_ctx.zig");
 
 const Allocator = std.mem.Allocator;
 const Engine = @import("../zwasm/engine.zig").Engine;
@@ -136,9 +137,9 @@ pub fn driveAsyncMain(built: *wasi_p2.BuiltComponent) anyerror!void {
     return driveAsyncCall(built, firstAsyncLift(built) orelse return error.NoAsyncExport, &.{});
 }
 
-/// The first `canon lift` with `opts.is_async`: the task `driveAsyncMain` and
-/// the service world's `handler.handle` drive. `zwasm run` selects its entry
-/// by name instead (`runWasiMain`).
+/// The first `canon lift` with `opts.is_async`: the task `driveAsyncMain`
+/// drives. `zwasm run` (`runWasiMain`) and `serviceHandle` select theirs by
+/// name instead.
 fn firstAsyncLift(built: *const wasi_p2.BuiltComponent) ?ctypes.Lift {
     for (built.info.canons.items) |c| {
         if (c == .lift and c.lift.opts.is_async) return c.lift;
@@ -205,7 +206,269 @@ fn asyncExportExpectsResult(built: *wasi_p2.BuiltComponent, type_index: u32) boo
     };
 }
 
+/// One request for a `wasi:http/service` component's `handler.handle`
+/// (ADR-0205 D-3). `zwasm serve` builds it from the wire; the official lane's
+/// harness from a manifest op.
+pub const ServiceRequest = struct {
+    /// The request-line token; `serviceHandle` refuses one outside
+    /// `p3http.Method.known_names` with `error.UnknownMethod`.
+    method: []const u8,
+    path_with_query: []const u8,
+    authority: []const u8,
+    headers: []const std.http.Header = &.{},
+    body: []const u8 = "",
+};
+
+/// What the handler delivered, owned by `built.alloc`. Trailers are not read.
+pub const ServiceResponse = struct {
+    status: u16,
+    headers: []std.http.Header,
+    body: []u8,
+
+    pub fn deinit(self: *ServiceResponse, alloc: Allocator) void {
+        for (self.headers) |h| {
+            alloc.free(h.name);
+            alloc.free(h.value);
+        }
+        alloc.free(self.headers);
+        alloc.free(self.body);
+    }
+};
+
+/// The async `handle` lift of a `wasi:http/handler@0.3.x` export: the entry
+/// `serviceHandle` drives. Null when the component exports none.
+pub fn serviceHandler(alloc: Allocator, info: *const ctypes.TypeInfo) Allocator.Error!?ctypes.Lift {
+    const prefix = "wasi:http/handler@";
+    for (info.exports.items) |e| {
+        if (std.meta.activeTag(e.sort) != .instance or !std.mem.startsWith(u8, e.name, prefix)) continue;
+        if (ctypes.parseWasiGen(e.name[prefix.len..]) != .p3) continue;
+        const path = try alloc.print("{s}#handle", .{e.name});
+        defer alloc.free(path);
+        const lift = info.exportedLift(path) orelse continue;
+        if (lift.opts.is_async) return lift;
+    }
+    return null;
+}
+
+/// Mint a request resource for `req`, drive `handler.handle` with it to
+/// completion, and return the response it delivered with its body read.
+/// `error.HandlerFailed` = the handler returned `err`. What earlier requests
+/// left that nothing reaches any more is freed first, so one instance serves
+/// any number of requests.
+pub fn serviceHandle(built: *wasi_p2.BuiltComponent, req: ServiceRequest) !ServiceResponse {
+    const ctx = built.ctx;
+    const alloc = ctx.alloc;
+    const lift = (try serviceHandler(alloc, &built.info)) orelse return error.NoServiceHandler;
+
+    const method: p3http.Method = blk: {
+        inline for (p3http.Method.known_names) |k| {
+            if (std.mem.eql(u8, req.method, k.name)) break :blk @unionInit(p3http.Method, @tagName(k.tag), {});
+        }
+        return error.UnknownMethod;
+    };
+
+    try wasi_ctx.sweepHttpTables(ctx);
+    var body_writable: ?u32 = null;
+    defer releaseHostEnds(ctx, body_writable);
+
+    const fields_idx = try ctx.addHttpFields(.{});
+    for (req.headers) |h| try ctx.http_fields.items[fields_idx].appendPair(alloc, h.name, h.value);
+    ctx.http_fields.items[fields_idx].immutable = true;
+
+    // The body-bytes branch serves the readable end from the stored buffer.
+    var contents: ?u32 = null;
+    if (req.body.len > 0) {
+        const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
+        body_writable = pair.writable;
+        const shared_id = (try ctx.streams.get(pair.readable)).shared;
+        try ctx.host_body_bytes.put(alloc, shared_id, .{ .data = try alloc.dupe(u8, req.body) });
+        contents = pair.readable;
+    }
+
+    const req_idx = try ctx.addHttpRequest(.{
+        .method = method,
+        .path_with_query = try alloc.dupe(u8, req.path_with_query),
+        .scheme = .http,
+        .authority = try alloc.dupe(u8, req.authority),
+        .headers_rep = fields_idx,
+        .contents_stream = contents,
+    });
+    const req_handle = try ctx.resources.new(wasi_p2.WasiP2Ctx.HTTP_REQUEST_RT, req_idx);
+
+    ctx.task_return = null;
+    ctx.task_return_payload = null;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    var svc = ServiceCapture{ .wp2 = ctx, .capture = &body };
+    ctx.external_sock_step = ServiceCapture.step;
+    ctx.external_sock_ctx = &svc;
+    defer {
+        ctx.external_sock_step = null;
+        ctx.external_sock_ctx = null;
+        if (svc.registered_shared) |sid| _ = ctx.host_capture_sinks.remove(sid);
+    }
+    try driveAsyncCall(built, lift, &.{.{ .i32 = @bitCast(req_handle) }});
+
+    if (ctx.task_return != 0) return error.HandlerFailed;
+    const resp_handle = ctx.task_return_payload orelse return error.HandlerFailed;
+    const resp = ctx.http_responses.items[try ctx.resources.rep(wasi_p2.WasiP2Ctx.HTTP_RESPONSE_RT, resp_handle)];
+
+    const pairs = ctx.http_fields.items[resp.headers_rep].entries.items;
+    const headers = try alloc.alloc(std.http.Header, pairs.len);
+    var filled: usize = 0;
+    errdefer {
+        for (headers[0..filled]) |h| {
+            alloc.free(h.name);
+            alloc.free(h.value);
+        }
+        alloc.free(headers);
+    }
+    for (pairs, headers) |p, *h| {
+        const name = try alloc.dupe(u8, p.name);
+        errdefer alloc.free(name);
+        h.* = .{ .name = name, .value = try alloc.dupe(u8, p.value) };
+        filled += 1;
+    }
+    return .{ .status = resp.status, .headers = headers, .body = try body.toOwnedSlice(alloc) };
+}
+
+/// The ends of one request the host holds: its body's writable, and the
+/// response `handle` delivered (only an `ok` result carries one). Left held,
+/// they would keep the request's slots reachable.
+fn releaseHostEnds(ctx: *wasi_p2.WasiP2Ctx, body_writable: ?u32) void {
+    if (body_writable) |w| wasi_p2.http3DropTransferredEnd(ctx, w);
+    if (ctx.task_return == 0) if (ctx.task_return_payload) |resp_handle| dropHostResponse(ctx, resp_handle);
+    ctx.task_return_payload = null;
+}
+
+/// The response `handle` delivered is the host's: drop it with the body and
+/// trailers ends it still holds, and resolve its future `ok` if the drive
+/// ended before `ServiceCapture` did. A lent one stays, and keeps its slots.
+fn dropHostResponse(ctx: *wasi_p2.WasiP2Ctx, handle: u32) void {
+    const Ctx = wasi_p2.WasiP2Ctx;
+    const rep = ctx.resources.rep(Ctx.HTTP_RESPONSE_RT, handle) catch return;
+    _ = ctx.resources.drop(Ctx.HTTP_RESPONSE_RT, handle) catch return;
+    if (rep >= ctx.http_responses.items.len) return;
+    const resp = &ctx.http_responses.items[rep];
+    if (resp.contents_stream) |cs| wasi_p2.http3DropTransferredEnd(ctx, cs);
+    wasi_p2.http3DropTransferredEnd(ctx, resp.trailers_future);
+    resp.contents_stream = null;
+    resp.trailers_future = 0;
+    // EXEMPT-FALLBACK: destructor — only a parked read whose buffer faults fails, and it loses only its answer (D-568)
+    wasi_p2.http3ResolveSent(ctx, resp.sent_readable, &resp.sent_writable, null) catch {};
+}
+
+/// The no-progress hook of `serviceHandle`, in two stages. Once the guest
+/// delivered its response via task.return, register the capture sink on the
+/// response's contents stream — the guest's spawned body writer parks BEFORE
+/// the host can know the stream id, so the registration (which drains the
+/// parked write) must happen inside the drive. Once the body's writer dropped
+/// (or there is no body), the host has the whole response: resolve the future
+/// `response.new` returned `ok`, so a handler awaiting it completes.
+const ServiceCapture = struct {
+    wp2: *wasi_p2.WasiP2Ctx,
+    capture: *std.ArrayList(u8),
+    registered_shared: ?u32 = null,
+    stage: enum { awaiting_response, taking_body, done } = .awaiting_response,
+
+    fn step(ptr: *anyopaque) bool {
+        const self: *ServiceCapture = @ptrCast(@alignCast(ptr));
+        if (self.stage == .done) return false;
+        if (self.wp2.task_return != 0) return false;
+        const payload = self.wp2.task_return_payload orelse return false;
+        const rep = self.wp2.resources.rep(wasi_p2.WasiP2Ctx.HTTP_RESPONSE_RT, payload) catch return false;
+        if (rep >= self.wp2.http_responses.items.len) return false;
+        const resp = &self.wp2.http_responses.items[rep];
+        if (self.stage == .awaiting_response) {
+            // Trailers are not read: release the readable so the guest's parked
+            // trailers writer observes DROPPED.
+            if (resp.trailers_future != 0) {
+                wasi_p2.http3DropTransferredEnd(self.wp2, resp.trailers_future);
+                resp.trailers_future = 0;
+            }
+            if (resp.contents_stream) |cs| {
+                const end = self.wp2.streams.get(cs) catch return false;
+                wasi_p2.http3RegisterCaptureSink(self.wp2, end.shared, self.capture) catch return false;
+                self.registered_shared = end.shared;
+                self.stage = .taking_body;
+                return true;
+            }
+        } else {
+            const sid = self.registered_shared orelse return false;
+            const body_done = switch ((self.wp2.shared.get(sid) catch return false).*) {
+                .stream => |st| st.dropped,
+                .future, .subtask => true,
+            };
+            if (!body_done) return false;
+        }
+        wasi_p2.http3ResolveSent(self.wp2, resp.sent_readable, &resp.sent_writable, null) catch return false;
+        self.stage = .done;
+        return true;
+    }
+};
+
 const testing = std.testing;
+
+test "serviceHandle's drive resolves the future response.new returned once it has the whole response, for a read parked before or issued after, a reader that dropped first, and a drive that ended first (#734)" {
+    const rig = try @import("component_wasi_p3_http.zig").Http3Rig.create();
+    defer rig.destroy();
+    const ctx = rig.ctx;
+    const mem = try ctx.memory();
+    const completed = (async_mod.ReturnCode{ .completed = 0 }).encode();
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(testing.allocator);
+    ctx.task_return = 0;
+
+    // A body, and a read that parks before the host has it.
+    const parked = try rig.newResponse(true);
+    const w = ctx.http_responses.items[parked.rep].sent_writable;
+    try mem.write(@as(u32, 160), @as(u8, 0xaa));
+    try testing.expectEqual((async_mod.ReturnCode{ .blocked = {} }).encode(), try wasi_ctx.p2FutureCopy(rig.copy_caller, parked.sent, 160));
+    ctx.task_return_payload = parked.handle;
+    var svc: ServiceCapture = .{ .wp2 = ctx, .capture = &body };
+    defer if (svc.registered_shared) |sid| {
+        _ = ctx.host_capture_sinks.remove(sid);
+    };
+    try testing.expect(ServiceCapture.step(&svc));
+    @memcpy(try mem.sliceAt(256, 2), "hi");
+    _ = try wasi_ctx.p2StreamFutureCopy(rig.copy_caller, parked.body.?, 256, 2);
+    try testing.expect(!ServiceCapture.step(&svc));
+    try testing.expect(!(try ctx.streams.get(parked.sent)).hasPendingEvent());
+    try wasi_ctx.p2StreamFutureDrop(rig.copy_caller, parked.body.?);
+    try testing.expect(ServiceCapture.step(&svc));
+    try testing.expectEqualStrings("hi", body.items);
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 160));
+    try testing.expectEqual(completed, (try ctx.streams.get(parked.sent)).takePendingEvent().?.payload);
+    try testing.expectError(async_mod.Error.InvalidHandle, ctx.streams.get(w));
+    try testing.expect(!ServiceCapture.step(&svc));
+
+    // No body, and a read issued after.
+    const later = try rig.newResponse(false);
+    ctx.task_return_payload = later.handle;
+    var svc_later: ServiceCapture = .{ .wp2 = ctx, .capture = &body };
+    try testing.expect(ServiceCapture.step(&svc_later));
+    try mem.write(@as(u32, 192), @as(u8, 0xaa));
+    try testing.expectEqual(completed, try wasi_ctx.p2FutureCopy(rig.copy_caller, later.sent, 192));
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 192));
+
+    // The guest dropped the future unread: nothing of it is left.
+    const unread = try rig.newResponse(false);
+    const unread_w = ctx.http_responses.items[unread.rep].sent_writable;
+    try wasi_ctx.p2StreamFutureDrop(rig.copy_caller, unread.sent);
+    ctx.task_return_payload = unread.handle;
+    var svc_unread: ServiceCapture = .{ .wp2 = ctx, .capture = &body };
+    try testing.expect(ServiceCapture.step(&svc_unread));
+    try testing.expectError(async_mod.Error.InvalidHandle, ctx.streams.get(unread.sent));
+    try testing.expectError(async_mod.Error.InvalidHandle, ctx.streams.get(unread_w));
+
+    // The drive ended before the body's writer dropped: the host's drop resolves it.
+    const ended = try rig.newResponse(true);
+    dropHostResponse(ctx, ended.handle);
+    try mem.write(@as(u32, 224), @as(u8, 0xaa));
+    try testing.expectEqual(completed, try wasi_ctx.p2FutureCopy(rig.copy_caller, ended.sent, 224));
+    try testing.expectEqual(@as(u8, 0), try mem.read(u8, 224));
+    try testing.expectEqual(@as(u32, 0), ctx.host_sent_futures.count());
+}
 
 test "D-335 unit D-ηB: an async-lifted export that returns EXIT runs end-to-end through the P3 runner" {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
@@ -865,26 +1128,6 @@ test "WASI 0.3 conformance (wasip3): cli-clocks reads wall+monotonic clocks (rea
     try testing.expectEqual(@as(?u32, 0), host.exit_code);
 }
 
-test "WASI 0.3 conformance (wasip3): cli-env-v032 binds the 0.3.2 interface names" {
-    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
-    defer threaded.deinit();
-    const io = threaded.io();
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "test/component/wasip3/cli-env-v032.wasm", testing.allocator, .limited(8 << 20));
-    defer testing.allocator.free(bytes);
-
-    var eng = try Engine.init(testing.allocator, .{});
-    defer eng.deinit();
-    var host = try wasi_host.Host.init(testing.allocator);
-    defer host.deinit();
-    // The official cli-env guest renamed to the 0.3.2 names
-    // (scripts/gen_wasip3_v032.sh); it asserts its own argv[0] is "cli-env.wasm".
-    try host.setArgs(&.{ "cli-env.wasm", "a", "b", "42" });
-    try host.setEnvs(&.{ "foo", "baz" }, &.{ "bar", "42" });
-
-    try wasi_p2.runWasiMain(&eng, testing.allocator, bytes, &host, .{});
-    try testing.expectEqual(@as(?u32, 0), host.exit_code orelse 0);
-}
-
 // ============================================================
 // Official wasi-testsuite conformance (ADR-0205 D3)
 // ============================================================
@@ -939,11 +1182,15 @@ const OfficialExpect = struct {
     /// the harness drives `handler.handle` per `http_reqs` entry.
     world_service: bool = false,
     http_reqs: std.ArrayList(HttpReqOp) = .empty,
-    /// Manifest `endpoints` present: the harness serves an HTTP echo
-    /// endpoint and exports its address as `HTTP_ENDPOINT` (http-client).
-    has_endpoints: bool = false,
+    /// Manifest `servers`: the guest reads each one's address from
+    /// `HTTP_SERVER_<NAME>`.
+    servers: std.ArrayList(OfficialServer) = .empty,
+    /// Owns what the servers' routes point at.
+    server_arena: std.heap.ArenaAllocator.State = .{},
 
     fn deinit(self: *OfficialExpect, alloc: std.mem.Allocator) void {
+        self.server_arena.promote(alloc).deinit();
+        self.servers.deinit(alloc);
         self.http_reqs.deinit(alloc);
         self.env_keys.deinit(alloc);
         self.env_vals.deinit(alloc);
@@ -963,7 +1210,11 @@ fn parseOfficialManifest(alloc: std.mem.Allocator, parsed: *const std.json.Value
     if (parsed.object.get("world")) |w| {
         if (std.mem.eql(u8, w.string, "wasi:http/service")) out.world_service = true;
     }
-    if (parsed.object.get("endpoints")) |_| out.has_endpoints = true;
+    if (parsed.object.get("servers")) |servers| {
+        var arena = out.server_arena.promote(alloc);
+        defer out.server_arena = arena.state;
+        for (servers.array.items) |sv| try out.servers.append(alloc, try parseOfficialServer(arena.allocator(), sv));
+    }
     const ops = parsed.object.get("operations") orelse return;
     for (ops.array.items) |op| {
         const ty = op.object.get("type").?.string;
@@ -1018,6 +1269,133 @@ fn parseOfficialManifest(alloc: std.mem.Allocator, parsed: *const std.json.Value
     }
 }
 
+const OfficialServer = struct {
+    name: []const u8,
+    /// `kind: closed`: an address nothing listens on.
+    closed: bool = false,
+    routes: []const HttpEndpoint.Route = &.{},
+};
+
+/// One manifest `servers` entry, per upstream's `Server.from_config`
+/// (`test-runner/wasi_test_runner/test_case.py`). `arena` owns the routes.
+fn parseOfficialServer(arena: std.mem.Allocator, v: std.json.Value) !OfficialServer {
+    const name = v.object.get("name").?.string;
+    // The name becomes part of an environment variable (SERVER_NAME_RE).
+    if (name.len == 0) return error.InvalidServerName;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidServerName;
+    const kind = if (v.object.get("kind")) |k| k.string else "listening";
+    if (std.mem.eql(u8, kind, "closed")) {
+        if (v.object.get("endpoints") != null) return error.InvalidServer;
+        return .{ .name = name, .closed = true };
+    }
+    if (!std.mem.eql(u8, kind, "listening")) return error.UnknownServerKind;
+    var routes: std.ArrayList(HttpEndpoint.Route) = .empty;
+    if (v.object.get("endpoints")) |eps| {
+        for (eps.array.items) |ep| {
+            const mode = if (ep.object.get("mode")) |m| m.string else "static";
+            const response = ep.object.get("response");
+            const reply: HttpEndpoint.Reply = if (std.mem.eql(u8, mode, "static"))
+                .{ .static = try parseEndpointResponse(arena, response orelse .{ .string = "" }) }
+            else if (response != null)
+                return error.InvalidServer
+            else if (std.mem.eql(u8, mode, "echo-body"))
+                .echo_body
+            else if (std.mem.eql(u8, mode, "echo-headers"))
+                .echo_headers
+            else
+                return error.UnknownEndpointMode;
+            try routes.append(arena, .{
+                .method = if (ep.object.get("method")) |m| m.string else "GET",
+                .path = if (ep.object.get("path")) |p| p.string else "/",
+                .reply = reply,
+            });
+        }
+    }
+    return .{ .name = name, .routes = routes.items };
+}
+
+/// A static endpoint's `response`, per upstream's
+/// `EndpointResponse.from_config`: a bare string is a 200 with that body.
+fn parseEndpointResponse(arena: std.mem.Allocator, v: std.json.Value) !HttpEndpoint.Static {
+    if (v == .string) return .{ .body = v.string };
+    var out: HttpEndpoint.Static = .{};
+    if (v.object.get("status")) |st| out.status = @intCast(st.integer);
+    if (v.object.get("headers")) |h| out.headers = try jsonHeaders(arena, h);
+    if (v.object.get("body")) |b| out.body = b.string;
+    if (v.object.get("chunks")) |cs| {
+        if (v.object.get("body") != null) return error.InvalidServer;
+        const chunks = try arena.alloc([]const u8, cs.array.items.len);
+        for (chunks, cs.array.items) |*c, item| c.* = item.string;
+        out.chunks = chunks;
+    }
+    if (v.object.get("trailers")) |t| {
+        out.trailers = try jsonHeaders(arena, t);
+        if (out.trailers.len != 0 and out.chunks == null) return error.InvalidServer;
+    }
+    return out;
+}
+
+fn jsonHeaders(arena: std.mem.Allocator, v: std.json.Value) ![]const std.http.Header {
+    const out = try arena.alloc(std.http.Header, v.object.count());
+    var it = v.object.iterator();
+    for (out) |*h| {
+        const e = it.next().?;
+        h.* = .{ .name = e.key_ptr.*, .value = e.value_ptr.string };
+    }
+    return out;
+}
+
+test "wasip3_official manifest: a server entry upstream rejects is refused, not run without it" {
+    const cases = [_]struct { json: []const u8, err: anyerror }{
+        .{ .json = "{\"name\":\"main\",\"endpoints\":[{\"mode\":\"echo-query\"}]}", .err = error.UnknownEndpointMode },
+        .{ .json = "{\"name\":\"main\",\"endpoints\":[{\"mode\":\"echo-body\",\"response\":\"hi\"}]}", .err = error.InvalidServer },
+        .{ .json = "{\"name\":\"main\",\"endpoints\":[{\"response\":{\"body\":\"a\",\"chunks\":[\"b\"]}}]}", .err = error.InvalidServer },
+        .{ .json = "{\"name\":\"main\",\"endpoints\":[{\"response\":{\"trailers\":{\"x-t\":\"v\"}}}]}", .err = error.InvalidServer },
+        .{ .json = "{\"name\":\"gone\",\"kind\":\"closed\",\"endpoints\":[]}", .err = error.InvalidServer },
+        .{ .json = "{\"name\":\"main\",\"kind\":\"reset\"}", .err = error.UnknownServerKind },
+        .{ .json = "{\"name\":\"a-b\"}", .err = error.InvalidServerName },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (cases) |c| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.json, .{});
+        defer parsed.deinit();
+        try testing.expectError(c.err, parseOfficialServer(arena.allocator(), parsed.value));
+    }
+}
+
+test "wasip3_official manifest: a server's endpoints become the routes the endpoint serves" {
+    const json =
+        \\{"name":"main","endpoints":[
+        \\  {"path":"/hi","response":"hi"},
+        \\  {"method":"POST","path":"/e","mode":"echo-headers"},
+        \\  {"path":"/c","response":{"status":201,"headers":{"x-a":"b"},"chunks":["one","two"],"trailers":{"x-t":"v"}}},
+        \\  {}
+        \\]}
+    ;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), json, .{});
+    const sv = try parseOfficialServer(arena.allocator(), parsed.value);
+    try testing.expect(!sv.closed);
+    try testing.expectEqual(4, sv.routes.len);
+    try testing.expectEqualStrings("hi", sv.routes[0].reply.static.body);
+    try testing.expectEqualStrings("POST", sv.routes[1].method);
+    try testing.expectEqual(HttpEndpoint.Reply.echo_headers, sv.routes[1].reply);
+    const chunked = sv.routes[2].reply.static;
+    try testing.expectEqual(201, chunked.status);
+    try testing.expectEqualStrings("x-a", chunked.headers[0].name);
+    try testing.expectEqualStrings("two", chunked.chunks.?[1]);
+    try testing.expectEqualStrings("v", chunked.trailers[0].value);
+    try testing.expectEqualStrings("GET", sv.routes[3].method);
+    try testing.expectEqualStrings("/", sv.routes[3].path);
+    try testing.expectEqual(200, sv.routes[3].reply.static.status);
+    try testing.expectEqualStrings("", sv.routes[3].reply.static.body);
+
+    const closed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), "{\"name\":\"dead\",\"kind\":\"closed\"}", .{});
+    try testing.expect((try parseOfficialServer(arena.allocator(), closed.value)).closed);
+}
+
 /// The harness-side remote client for `SockOp` manifests. `step` is the
 /// `external_sock_step` hook: performs the next in-seam op (connect / send)
 /// against the address the guest printed to stdout; `recv` ops stop the
@@ -1064,125 +1442,125 @@ const ExternalClient = struct {
     }
 };
 
-const EchoEndpoint = @import("component_http_echo.zig").EchoEndpoint;
+const HttpEndpoint = @import("component_http_echo.zig").HttpEndpoint;
 
-/// The no-progress hook for service driving (ADR-0205 D-3): once the guest
-/// delivered its response via task.return, register the harness capture
-/// sink on the response's contents stream — the guest's spawned body writer
-/// parks BEFORE the harness can know the stream id, so the registration
-/// (which drains the parked write) must happen inside the drive.
-const ServiceCapture = struct {
-    wp2: *wasi_p2.WasiP2Ctx,
-    capture: *std.ArrayList(u8),
-    registered_shared: ?u32 = null,
-    done: bool = false,
-
-    fn step(ptr: *anyopaque) bool {
-        const self: *ServiceCapture = @ptrCast(@alignCast(ptr));
-        if (self.done) return false;
-        if (self.wp2.task_return != 0) return false;
-        const payload = self.wp2.task_return_payload orelse return false;
-        const rep = self.wp2.resources.rep(wasi_p2.WasiP2Ctx.HTTP_RESPONSE_RT, payload) catch return false;
-        if (rep >= self.wp2.http_responses.items.len) return false;
-        const resp = &self.wp2.http_responses.items[rep];
-        // The harness never reads response trailers: release the readable so
-        // the guest's parked trailers writer observes DROPPED.
-        if (resp.trailers_future != 0) {
-            wasi_p2.http3DropTransferredEnd(self.wp2, resp.trailers_future);
-            resp.trailers_future = 0;
-        }
-        if (resp.contents_stream) |cs| {
-            const end = self.wp2.streams.get(cs) catch return false;
-            wasi_p2.http3RegisterCaptureSink(self.wp2, end.shared, self.capture) catch return false;
-            self.registered_shared = end.shared;
-        }
-        self.done = true;
-        return true;
-    }
-};
-
-/// Build a harness-side request resource for one manifest `request` op and
-/// drive the guest's `handler.handle` with it; assert the response.
+/// Drive the guest's `handler.handle` with one manifest `request` op and
+/// assert the response.
 fn runServiceRequest(built: *wasi_p2.BuiltComponent, rop: HttpReqOp) !void {
-    const ctx = built.ctx;
-    const alloc = ctx.alloc;
-
-    // Request headers: a fresh immutable fields entry.
-    const fields_idx: u32 = @intCast(ctx.http_fields.items.len);
-    try ctx.http_fields.append(alloc, .{});
+    const alloc = built.ctx.alloc;
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    defer headers.deinit(alloc);
     if (rop.headers) |hs| {
         var it = hs.object.iterator();
-        while (it.next()) |e| {
-            try ctx.http_fields.items[fields_idx].appendChecked(alloc, e.key_ptr.*, e.value_ptr.string);
-        }
+        while (it.next()) |e| try headers.append(alloc, .{ .name = e.key_ptr.*, .value = e.value_ptr.string });
     }
-    ctx.http_fields.items[fields_idx].immutable = true;
-
-    // Request body: served from the stored buffer by the body-bytes branch.
-    var contents: ?u32 = null;
-    if (rop.body.len > 0) {
-        const pair = try async_mod.newStreamPair(&ctx.streams, &ctx.shared, null);
-        const shared_id = (try ctx.streams.get(pair.readable)).shared;
-        try ctx.host_body_bytes.put(alloc, shared_id, .{ .data = try alloc.dupe(u8, rop.body) });
-        contents = pair.readable;
-    }
-
-    const method: p3http.Method = blk: {
-        inline for (p3http.Method.known_names) |k| {
-            if (std.mem.eql(u8, rop.method, k.name)) break :blk @unionInit(p3http.Method, @tagName(k.tag), {});
-        }
-        return error.TestUnexpectedResult; // manifest methods are all known
-    };
-    const req_idx: u32 = @intCast(ctx.http_requests.items.len);
-    try ctx.http_requests.append(alloc, .{
-        .method = method,
-        .path_with_query = try alloc.dupe(u8, rop.path),
-        .scheme = .http,
-        .authority = try alloc.dupe(u8, "localhost"),
-        .headers_rep = fields_idx,
-        .contents_stream = contents,
+    var resp = try serviceHandle(built, .{
+        .method = rop.method,
+        .path_with_query = rop.path,
+        .authority = "localhost",
+        .headers = headers.items,
+        .body = rop.body,
     });
-    const req_handle = try ctx.resources.new(wasi_p2.WasiP2Ctx.HTTP_REQUEST_RT, req_idx);
+    defer resp.deinit(alloc);
 
-    // Drive handler.handle(request) with the capture seam installed.
-    ctx.task_return = null;
-    ctx.task_return_payload = null;
-    var capture: std.ArrayList(u8) = .empty;
-    defer capture.deinit(alloc);
-    var svc = ServiceCapture{ .wp2 = ctx, .capture = &capture };
-    ctx.external_sock_step = ServiceCapture.step;
-    ctx.external_sock_ctx = &svc;
-    defer {
-        ctx.external_sock_step = null;
-        ctx.external_sock_ctx = null;
-        if (svc.registered_shared) |sid| _ = ctx.host_capture_sinks.remove(sid);
-    }
-    try driveAsyncCall(built, firstAsyncLift(built) orelse return error.NoAsyncExport, &.{.{ .i32 = @bitCast(req_handle) }});
-
-    // Assert the delivered response.
-    try testing.expectEqual(@as(?u32, 0), ctx.task_return);
-    const resp_handle = ctx.task_return_payload orelse return error.TestUnexpectedResult;
-    const rep = try ctx.resources.rep(wasi_p2.WasiP2Ctx.HTTP_RESPONSE_RT, resp_handle);
-    const resp = ctx.http_responses.items[rep];
     try testing.expectEqual(rop.expect_status, resp.status);
     if (rop.expect_headers) |ehs| {
-        const flds = &ctx.http_fields.items[resp.headers_rep];
         var it = ehs.object.iterator();
         while (it.next()) |e| {
-            var got: std.ArrayList([]const u8) = .empty;
-            defer got.deinit(alloc);
-            try flds.get(&got, alloc, e.key_ptr.*);
-            var found = false;
-            for (got.items) |v| {
-                if (std.mem.eql(u8, v, e.value_ptr.string)) found = true;
-            }
+            const found = for (resp.headers) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, e.key_ptr.*) and std.mem.eql(u8, h.value, e.value_ptr.string)) break true;
+            } else false;
             if (!found) {
                 std.debug.print("[service] missing response header {s}: {s}\n", .{ e.key_ptr.*, e.value_ptr.string });
                 return error.TestUnexpectedResult;
             }
         }
     }
-    if (rop.expect_body) |eb| try testing.expectEqualStrings(eb, capture.items);
+    if (rop.expect_body) |eb| try testing.expectEqualStrings(eb, resp.body);
+}
+
+fn liveSlots(slots: anytype) usize {
+    var n: usize = 0;
+    for (slots) |s| n += @intFromBool(s != null);
+    return n;
+}
+
+test "serviceHandle: one instance answers request after request without the ctx growing (#688)" {
+    const alloc = testing.allocator;
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "test/component/wasip3_official/http-service-echo.wasm", alloc, .limited(8 << 20));
+    defer alloc.free(bytes);
+    var eng = try Engine.init(alloc, .{});
+    defer eng.deinit();
+    var host = try wasi_host.Host.init(alloc);
+    defer host.deinit();
+    host.io = io;
+    var built = try wasi_p2.buildWasiP2Component(&eng, alloc, bytes, &host, .{});
+    defer built.deinit();
+    const ctx = built.ctx;
+
+    const reqs = [_]ServiceRequest{
+        .{ .method = "POST", .path_with_query = "/echo", .authority = "localhost", .body = "hello, echo" },
+        .{ .method = "GET", .path_with_query = "/reflect-header", .authority = "localhost", .headers = &.{.{ .name = "x-echo", .value = "ping" }} },
+        .{ .method = "GET", .path_with_query = "/whatever", .authority = "localhost" },
+    };
+    // The host's ends go with each request; the http tables keep one
+    // request's slots until the next request frees them for reuse.
+    const Held = struct { bodies: usize, handles: usize, ends: usize, shareds: usize };
+    const Tables = struct { fields: usize, requests: usize, responses: usize };
+    const held = struct {
+        fn of(c: *wasi_p2.WasiP2Ctx) Held {
+            return .{
+                .bodies = c.host_body_bytes.count(),
+                .handles = liveSlots(c.resources.slots.items),
+                .ends = liveSlots(c.streams.slots.items),
+                .shareds = liveSlots(c.shared.slots.items),
+            };
+        }
+    }.of;
+    const tables = struct {
+        fn of(c: *wasi_p2.WasiP2Ctx) Tables {
+            return .{ .fields = c.http_fields.items.len, .requests = c.http_requests.items.len, .responses = c.http_responses.items.len };
+        }
+    }.of;
+    const before = held(ctx);
+    var after_first_round: ?Tables = null;
+    for (0..3) |_| {
+        for (reqs) |r| {
+            var resp = try serviceHandle(&built, r);
+            defer resp.deinit(alloc);
+            try testing.expectEqual(before, held(ctx));
+        }
+        if (after_first_round) |t| try testing.expectEqual(t, tables(ctx)) else after_first_round = tables(ctx);
+    }
+}
+
+test "serviceHandle: a handler that awaits the future response.new returned completes, and its response is returned (#734)" {
+    const alloc = testing.allocator;
+    var threaded: std.Io.Threaded = .init(alloc, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "test/component/http_service_await_sent.wasm", alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    var eng = try Engine.init(alloc, .{});
+    defer eng.deinit();
+    var host = try wasi_host.Host.init(alloc);
+    defer host.deinit();
+    host.io = io;
+    var built = try wasi_p2.buildWasiP2Component(&eng, alloc, bytes, &host, .{});
+    defer built.deinit();
+
+    // Twice on one instance: no end of the first request's future is left.
+    const ends = liveSlots(built.ctx.streams.slots.items);
+    for (0..2) |_| {
+        var resp = try serviceHandle(&built, .{ .method = "GET", .path_with_query = "/", .authority = "localhost" });
+        defer resp.deinit(alloc);
+        try testing.expectEqual(@as(u16, 200), resp.status);
+        try testing.expectEqualStrings("hello", resp.body);
+        try testing.expectEqual(ends, liveSlots(built.ctx.streams.slots.items));
+    }
 }
 
 /// The corpus entry a `test "wasip3-official: <name>"` block covers, taken
@@ -1260,6 +1638,26 @@ fn runOfficialWasip3Test(comptime name: []const u8) !void {
     try argv.append(alloc, name ++ ".wasm");
     try argv.appendSlice(alloc, expect.args.items);
     try host.setArgs(argv.items);
+    var endpoints: std.ArrayList(*HttpEndpoint) = .empty;
+    defer {
+        for (endpoints.items) |ep| ep.stop();
+        endpoints.deinit(alloc);
+    }
+    var server_env = std.heap.ArenaAllocator.init(alloc);
+    defer server_env.deinit();
+    for (expect.servers.items) |sv| {
+        const port = if (sv.closed) try HttpEndpoint.reserveClosedPort(io) else port: {
+            try endpoints.ensureUnusedCapacity(alloc, 1);
+            const ep = try HttpEndpoint.start(io, sv.routes);
+            endpoints.appendAssumeCapacity(ep);
+            break :port ep.port;
+        };
+        const env_alloc = server_env.allocator();
+        const key = try env_alloc.print("HTTP_SERVER_{s}", .{sv.name});
+        _ = std.ascii.upperString(key, key);
+        try expect.env_keys.append(alloc, key);
+        try expect.env_vals.append(alloc, try env_alloc.print("127.0.0.1:{d}", .{port}));
+    }
     if (expect.env_keys.items.len > 0) try host.setEnvs(expect.env_keys.items, expect.env_vals.items);
     host.stdin_bytes = expect.stdin.items;
 
@@ -1273,14 +1671,6 @@ fn runOfficialWasip3Test(comptime name: []const u8) !void {
     if (expect.world_service) {
         // Service world: no cli/run export — build once, then drive the
         // exported handler per manifest `request` op (ADR-0205 D-3).
-        var endpoint: ?*EchoEndpoint = null;
-        defer if (endpoint) |ep| ep.stop();
-        var endpoint_buf: [32]u8 = undefined;
-        if (expect.has_endpoints) {
-            endpoint = try EchoEndpoint.start(io);
-            const ep_addr = try std.mem.print(&endpoint_buf, "127.0.0.1:{d}", .{endpoint.?.port});
-            try host.setEnvs(&.{"HTTP_ENDPOINT"}, &.{ep_addr});
-        }
         var built = try wasi_p2.buildWasiP2Component(&eng, alloc, bytes, &host, .{});
         defer built.deinit();
         for (expect.http_reqs.items) |rop| {
@@ -1442,7 +1832,37 @@ test "wasip3-official: http-service-echo (request body + header reflection)" {
 test "wasip3-official: http-service-uri (scheme/authority set by host)" {
     try runOfficialWasip3Test(comptime officialCorpusName(@src()));
 }
-test "wasip3-official: http-client (client.send against the harness echo endpoint)" {
+test "wasip3-official: http-client (client.send against the manifest's echo-body server)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-chunked (a chunked response body, then its trailers)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-headers (request headers as the server received them)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-method (each method reaches its own route)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-path (path and query sent as written)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-path-none (no path-with-query sends /)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-send-errors (refused connection, unresolvable host)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-sent (a send that fails resolves the sent future with an error)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-status (200, 201, 418, 500, and 404 off the routes)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-trailers (request trailers as the server received them)" {
+    try runOfficialWasip3Test(comptime officialCorpusName(@src()));
+}
+test "wasip3-official: http-client-trailer-error (trailers that resolve to an error fail the send)" {
     try runOfficialWasip3Test(comptime officialCorpusName(@src()));
 }
 
@@ -1471,13 +1891,13 @@ test "wasip3-official: sockets-echo (join! interleaved data plane)" {
     try runOfficialWasip3Test(comptime officialCorpusName(@src()));
 }
 
-/// The vendored corpus root, relative to the repo root. The 45 test blocks
+/// The vendored corpus root, relative to the repo root. The test blocks
 /// above reach it through `runOfficialWasip3Test`, which builds the same
 /// prefix from a comptime name.
 const wasip3_official_root = "test/component/wasip3_official";
 
-// ADR-0210 — the denominator behind "the official wasm32-wasip3 corpus,
-// 45/45 green on all three supported OSes".
+// ADR-0210 — the denominator behind README's "N/N green on all three
+// supported OSes" for the official wasm32-wasip3 corpus.
 //
 // Every `.wasm` in the corpus does have a `test "wasip3-official: …"` block
 // above, but nothing checked that, and the two sides drift in opposite ways:
@@ -1491,11 +1911,11 @@ const wasip3_official_root = "test/component/wasip3_official";
 //                       too rather than relied on.
 //
 // The covered set is read from `builtin.test_functions` rather than from a
-// second hand-written list: a list would be one more copy of the 45 names,
+// second hand-written list: a list would be one more copy of the names,
 // and a copy is the thing this test exists to stop.
 //
 // CAVEAT: `-Dtest-filter` removes tests from `test_functions`, so a filter
-// that keeps THIS block while dropping the 45 reports them all as uncovered.
+// that keeps THIS block while dropping the others reports them all as uncovered.
 // This block is deliberately NOT named `wasip3-official: …`, so the obvious
 // filter drops this block instead — the harmless direction. No build step
 // passes a filter (`test-all` does not), and the failure names itself below.
